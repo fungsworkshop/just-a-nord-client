@@ -10,13 +10,16 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::net::Ipv4Addr;
 use std::time::Duration;
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, ERROR_OBJECT_ALREADY_EXISTS, HMODULE};
+use windows_sys::Win32::Foundation::{
+    FreeLibrary, GetLastError, ERROR_MORE_DATA, ERROR_OBJECT_ALREADY_EXISTS, HMODULE,
+};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceLuidToGuid, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
-    DeleteIpForwardEntry2, GetBestRoute2, GetIpInterfaceEntry, InitializeIpForwardEntry,
-    InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry, SetInterfaceDnsSettings,
-    SetIpInterfaceEntry, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
-    DNS_SETTING_NAMESERVER, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
+    ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
+    CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, GetBestRoute, GetIpInterfaceEntry,
+    InitializeIpForwardEntry, InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry,
+    SetInterfaceDnsSettings, SetIpInterfaceEntry, DNS_INTERFACE_SETTINGS,
+    DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, MIB_IPFORWARDROW, MIB_IPFORWARD_ROW2,
+    MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::{AF_INET, IN_ADDR, SOCKADDR_IN, SOCKADDR_INET};
@@ -199,16 +202,23 @@ fn make_sockaddr_v4(ip: Ipv4Addr, port: u16) -> SOCKADDR_INET {
     sa
 }
 
-fn get_best_route_v4(dest: Ipv4Addr) -> Option<MIB_IPFORWARD_ROW2> {
-    let dest_sa = make_sockaddr_v4(dest, 0);
-    let mut best_route: MIB_IPFORWARD_ROW2 = unsafe { zeroed() };
-    let mut best_src: SOCKADDR_INET = unsafe { zeroed() };
-    let status = unsafe { GetBestRoute2(null(), 0, null(), &dest_sa, 0, &mut best_route, &mut best_src) };
-    if status == 0 {
-        Some(best_route)
-    } else {
-        None
+fn get_best_route_v4(dest: Ipv4Addr) -> Result<(NET_LUID_LH, SOCKADDR_INET), String> {
+    let dest_u32 = u32::from_ne_bytes(dest.octets());
+    let mut row: MIB_IPFORWARDROW = unsafe { zeroed() };
+    let status = unsafe { GetBestRoute(dest_u32, 0, &mut row) };
+    if status != 0 {
+        return Err(format!("GetBestRoute({dest}) failed (error {status})"));
     }
+    let mut phys_luid: NET_LUID_LH = unsafe { zeroed() };
+    let status = unsafe { ConvertInterfaceIndexToLuid(row.dwForwardIfIndex, &mut phys_luid) };
+    if status != 0 {
+        return Err(format!(
+            "ConvertInterfaceIndexToLuid({}) failed (error {status})",
+            row.dwForwardIfIndex
+        ));
+    }
+    let next_hop = make_sockaddr_v4(Ipv4Addr::from(row.dwForwardNextHop.to_ne_bytes()), 0);
+    Ok((phys_luid, next_hop))
 }
 
 fn add_route_v4(
@@ -256,7 +266,7 @@ impl ActiveTunnel {
 
         let dll = WgDll::load()?;
         // Capture physical default route BEFORE touching adapter or routes.
-        let orig_route = get_best_route_v4(server_ip);
+        let (orig_luid, orig_nh) = get_best_route_v4(server_ip)?;
 
         let name_w = wide(ADAPTER_NAME);
         let tunnel_w = wide("WireGuard");
@@ -380,10 +390,8 @@ impl ActiveTunnel {
         }
 
         // 5. Install endpoint bypass route + split default routes (0.0.0.0/1 & 128.0.0.0/1).
-        if let Some(orig) = orig_route {
-            if let Some(row) = add_route_v4(orig.InterfaceLuid, server_ip, 32, orig.NextHop, 0)? {
-                tunnel.routes.push(row);
-            }
+        if let Some(row) = add_route_v4(orig_luid, server_ip, 32, orig_nh, 0)? {
+            tunnel.routes.push(row);
         }
         let zero_nh = make_sockaddr_v4(Ipv4Addr::UNSPECIFIED, 0);
         if let Some(row) = add_route_v4(luid, Ipv4Addr::new(0, 0, 0, 0), 1, zero_nh, 0)? {
@@ -404,7 +412,7 @@ impl ActiveTunnel {
             if cancel.load(Ordering::SeqCst) {
                 return Err("Cancelled".to_string());
             }
-            if let Some(st) = tunnel.stats() {
+            if let Ok(st) = tunnel.stats() {
                 if st.handshake_ok {
                     break;
                 }
@@ -418,26 +426,44 @@ impl ActiveTunnel {
         Ok(tunnel)
     }
 
-    pub fn stats(&self) -> Option<TunnelStats> {
-        let mut buf = [0u8; size_of::<SinglePeerConfig>() + 256];
-        let mut size = buf.len() as u32;
-        let ok = unsafe {
-            (self.dll.get_config)(
-                self.adapter,
-                buf.as_mut_ptr() as *mut WireGuardInterface,
-                &mut size,
-            )
-        };
-        if ok != 0 && size as usize >= size_of::<SinglePeerConfig>() {
-            let cfg = unsafe { &*(buf.as_ptr() as *const SinglePeerConfig) };
-            Some(TunnelStats {
-                tx_bytes: cfg.peer.tx_bytes,
-                rx_bytes: cfg.peer.rx_bytes,
-                handshake_ok: cfg.peer.last_handshake > 0,
-            })
-        } else {
-            None
+    pub fn stats(&self) -> Result<TunnelStats, u32> {
+        let mut buf = vec![0u64; 512]; // 4096 bytes, 8-byte aligned for WIREGUARD_INTERFACE
+        for _ in 0..4 {
+            let mut size = (buf.len() * size_of::<u64>()) as u32;
+            let ok = unsafe {
+                (self.dll.get_config)(
+                    self.adapter,
+                    buf.as_mut_ptr() as *mut WireGuardInterface,
+                    &mut size,
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_MORE_DATA {
+                    buf.resize((size as usize).div_ceil(8), 0);
+                    continue;
+                }
+                return Err(err);
+            }
+            let min_size = size_of::<WireGuardInterface>() + size_of::<WireGuardPeer>();
+            if (size as usize) < min_size {
+                return Err(0);
+            }
+            let iface = unsafe { &*(buf.as_ptr() as *const WireGuardInterface) };
+            if iface.peers_count < 1 {
+                return Err(0);
+            }
+            let peer = unsafe {
+                &*((buf.as_ptr() as *const u8).add(size_of::<WireGuardInterface>())
+                    as *const WireGuardPeer)
+            };
+            return Ok(TunnelStats {
+                tx_bytes: peer.tx_bytes,
+                rx_bytes: peer.rx_bytes,
+                handshake_ok: peer.last_handshake > 0,
+            });
         }
+        Err(ERROR_MORE_DATA)
     }
 
     pub fn server(&self) -> &ServerInfo {

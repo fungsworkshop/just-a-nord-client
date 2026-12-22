@@ -10,10 +10,10 @@ use core::mem::{size_of, zeroed};
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetStockObject, SetBkMode, COLOR_BTNFACE, DEFAULT_GUI_FONT,
-    HBRUSH, HDC, HGDIOBJ, TRANSPARENT,
+    CreateFontIndirectW, DeleteObject, GetStockObject, GetSysColorBrush, SetBkMode, COLOR_BTNFACE,
+    DEFAULT_GUI_FONT, HBRUSH, HDC, HGDIOBJ, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -181,15 +181,18 @@ fn update_stats_timer(st: &AppState) {
 
 fn refresh_stats(st: &mut AppState) {
     if let Some(tunnel) = st.tunnel.as_ref() {
-        if let Some(stats) = tunnel.stats() {
-            let hs = if stats.handshake_ok { "OK" } else { "Pending" };
-            st.stats_text = format!(
-                "Handshake: {hs}  |  RX: {}  |  TX: {}",
-                format_bytes(stats.rx_bytes),
-                format_bytes(stats.tx_bytes)
-            );
-        } else {
-            st.stats_text = "Handshake: Pending".to_string();
+        match tunnel.stats() {
+            Ok(stats) => {
+                let hs = if stats.handshake_ok { "OK" } else { "Pending" };
+                st.stats_text = format!(
+                    "Handshake: {hs}  |  RX: {}  |  TX: {}",
+                    format_bytes(stats.rx_bytes),
+                    format_bytes(stats.tx_bytes)
+                );
+            }
+            Err(code) => {
+                st.stats_text = format!("Handshake: Pending (stats err {code})");
+            }
         }
     } else {
         st.stats_text = "Idle".to_string();
@@ -473,7 +476,7 @@ unsafe extern "system" fn dlg_proc(
     match msg {
         WM_CTLCOLORSTATIC => {
             SetBkMode(wparam as HDC, TRANSPARENT as i32);
-            (COLOR_BTNFACE + 1) as HBRUSH as LRESULT
+            GetSysColorBrush(COLOR_BTNFACE) as LRESULT
         }
         WM_COMMAND => {
             let id = (wparam & 0xffff) as i32;
@@ -718,8 +721,7 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_CTLCOLORSTATIC => {
             SetBkMode(wparam as HDC, TRANSPARENT as i32);
-            let _ = COLORREF::default();
-            (COLOR_BTNFACE + 1) as HBRUSH as LRESULT
+            GetSysColorBrush(COLOR_BTNFACE) as LRESULT
         }
         WM_TIMER => {
             if wparam == TIMER_STATS_ID {
@@ -767,16 +769,10 @@ unsafe extern "system" fn wnd_proc(
                 match res {
                     Ok(tunnel) => {
                         let srv = tunnel.server();
-                        let hs = tunnel.stats().is_some_and(|s| s.handshake_ok);
                         st.status_text = format!(
                             "Connected: {} ({}, load {}%)",
                             srv.hostname, srv.station, srv.load
                         );
-                        st.stats_text = if hs {
-                            "Handshake: OK".to_string()
-                        } else {
-                            "Handshake: Pending".to_string()
-                        };
                         st.tunnel = Some(tunnel);
                         refresh_stats(st);
                         update_stats_timer(st);
