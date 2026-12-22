@@ -5,6 +5,7 @@ mod firewall;
 mod json;
 mod nord_api;
 mod oauth_cb;
+mod settings;
 mod tray;
 mod wg;
 mod winhttp;
@@ -207,8 +208,10 @@ fn cmd_connect(args: &[String]) -> Result<(), String> {
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
-        print_usage();
-        return Ok(());
+        if !ensure_admin(&["tray".to_string()])? {
+            return Ok(());
+        }
+        return tray::run_tray();
     };
     let rest = &args[1..];
 
