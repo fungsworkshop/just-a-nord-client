@@ -214,11 +214,11 @@ fn refresh_ui(st: &AppState) {
     set_text(st.hwnd_stats, &st.stats_text);
     set_text(
         st.hwnd_account,
-        if st.signed_in {
-            "Account: Signed in"
-        } else {
-            "Account: Not signed in"
-        },
+        &format!(
+            "Account: {}  |  v{}",
+            if st.signed_in { "Signed in" } else { "Not signed in" },
+            env!("CARGO_PKG_VERSION")
+        ),
     );
 
     let btn_label = if st.connecting {
@@ -1056,7 +1056,11 @@ pub fn run() -> Result<(), String> {
         let hwnd = CreateWindowExW(
             0,
             cls_w.as_ptr(),
-            wide("nordlite — Just a NordVPN Client").as_ptr(),
+            wide(&format!(
+                "nordlite {} — Just a NordVPN Client",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .as_ptr(),
             style,
             200,
             200,
