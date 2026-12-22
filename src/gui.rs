@@ -184,11 +184,18 @@ fn refresh_stats(st: &mut AppState) {
         match tunnel.stats() {
             Ok(stats) => {
                 let hs = if stats.handshake_ok { "OK" } else { "Pending" };
-                st.stats_text = format!(
+                let mut text = format!(
                     "Handshake: {hs}  |  RX: {}  |  TX: {}",
                     format_bytes(stats.rx_bytes),
                     format_bytes(stats.tx_bytes)
                 );
+                if !stats.handshake_ok {
+                    if let Some(log) = crate::wg::last_driver_log() {
+                        let short: String = log.chars().take(90).collect();
+                        text.push_str(&format!("  |  {short}"));
+                    }
+                }
+                st.stats_text = text;
             }
             Err(code) => {
                 st.stats_text = format!("Handshake: Pending (stats err {code})");

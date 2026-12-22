@@ -33,6 +33,9 @@
 
 ## Notes
 
+- **Diagnosing a stalled handshake**: the WireGuardNT driver log is captured and appended to `%LOCALAPPDATA%\nordlite\driver.log` (capped at 256 KB), and the newest driver line is shown in the stats strip while the handshake is still `Pending`.
+- Route conflicts are replaced instead of ignored: if a stale route for the server `/32` or the split defaults already exists, the app deletes and re-creates it and errors out if the prefix is owned by another adapter.
+
 - **Dedicated IP**: Over NordLynx/WireGuard, NordVPN allows **1 simultaneous connection** per Dedicated IP.
 - **Safety**: Because the Kill Switch uses a WFP **dynamic session** (`FWPM_SESSION_FLAG_DYNAMIC`), the Windows kernel automatically drops all `nordlite` firewall filters if the app closes, crashes, is terminated, or loses power — no manual firewall reset is ever needed.
 - **Manifest**: Embedded with `asInvoker` so browser-triggered `nordvpn://` callbacks never trigger an extra UAC prompt; the main GUI self-elevates via UAC only when needed.

@@ -10,8 +10,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::net::Ipv4Addr;
 use std::time::Duration;
 use windows_sys::core::GUID;
+use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{
-    FreeLibrary, GetLastError, ERROR_MORE_DATA, ERROR_OBJECT_ALREADY_EXISTS, HMODULE,
+    FreeLibrary, GetLastError, ERROR_INVALID_DATA, ERROR_MORE_DATA, ERROR_OBJECT_ALREADY_EXISTS,
+    HMODULE,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
@@ -86,6 +88,9 @@ type CreateAdapterFn =
 type CloseAdapterFn = unsafe extern "system" fn(AdapterHandle);
 type GetAdapterLuidFn = unsafe extern "system" fn(AdapterHandle, *mut NET_LUID_LH);
 type SetAdapterStateFn = unsafe extern "system" fn(AdapterHandle, u32) -> i32;
+type LoggerCallbackFn = unsafe extern "system" fn(u32, u64, *const u16);
+type SetLoggerFn = unsafe extern "system" fn(Option<LoggerCallbackFn>);
+type SetAdapterLoggingFn = unsafe extern "system" fn(AdapterHandle, u32) -> i32;
 type SetConfigFn =
     unsafe extern "system" fn(AdapterHandle, *const WireGuardInterface, u32) -> i32;
 type GetConfigFn =
@@ -99,6 +104,68 @@ struct WgDll {
     set_adapter_state: SetAdapterStateFn,
     set_config: SetConfigFn,
     get_config: GetConfigFn,
+    set_logger: SetLoggerFn,
+    set_adapter_logging: SetAdapterLoggingFn,
+}
+
+// ---- WireGuardNT driver log capture (the only way to see why a handshake stalls) ----
+
+const DRIVER_LOG_MAX_LINES: usize = 200;
+const DRIVER_LOG_FILE_MAX_BYTES: u64 = 256 * 1024;
+
+static DRIVER_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+unsafe extern "system" fn wg_log_callback(level: u32, _timestamp: u64, message: *const u16) {
+    if message.is_null() {
+        return;
+    }
+    let mut len = 0usize;
+    while len < 1024 && *message.add(len) != 0 {
+        len += 1;
+    }
+    let text = String::from_utf16_lossy(core::slice::from_raw_parts(message, len));
+    let tag = match level {
+        0 => "info",
+        1 => "warn",
+        _ => "err",
+    };
+    let line = format!("[{tag}] {text}");
+    if let Ok(mut log) = DRIVER_LOG.lock() {
+        if log.len() >= DRIVER_LOG_MAX_LINES {
+            log.remove(0);
+        }
+        log.push(line.clone());
+    }
+    append_driver_log_file(&line);
+}
+
+fn append_driver_log_file(line: &str) {
+    let Ok(base) = std::env::var("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = std::path::Path::new(&base).join("nordlite");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("driver.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > DRIVER_LOG_FILE_MAX_BYTES {
+            let _ = std::fs::write(&path, b"");
+        }
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Most recent WireGuardNT driver message, for surfacing a stalled handshake.
+pub fn last_driver_log() -> Option<String> {
+    DRIVER_LOG.lock().ok()?.last().cloned()
 }
 
 impl WgDll {
@@ -134,6 +201,8 @@ impl WgDll {
                 set_adapter_state: transmute(get_sym(b"WireGuardSetAdapterState\0")?),
                 set_config: transmute(get_sym(b"WireGuardSetConfiguration\0")?),
                 get_config: transmute(get_sym(b"WireGuardGetConfiguration\0")?),
+                set_logger: transmute(get_sym(b"WireGuardSetLogger\0")?),
+                set_adapter_logging: transmute(get_sym(b"WireGuardSetAdapterLogging\0")?),
             })
         }
     }
@@ -240,13 +309,37 @@ fn add_route_v4(
 
     let status = unsafe { CreateIpForwardEntry2(&row) };
     if status == 0 {
-        Ok(Some(row))
-    } else if status == ERROR_OBJECT_ALREADY_EXISTS {
-        Ok(None)
-    } else {
-        Err(format!(
-            "CreateIpForwardEntry2({prefix}/{prefix_len}) failed (error {status})"
-        ))
+        return Ok(Some(row));
+    }
+    if status == ERROR_OBJECT_ALREADY_EXISTS {
+        // A stale entry from a previous run or session may still hold this prefix with a
+        // wrong next hop / interface (e.g. the bypass route pointing back into the tunnel,
+        // which turns every handshake packet into a loop). Replace it instead of trusting it.
+        let _ = unsafe { DeleteIpForwardEntry2(&row) };
+        let retry = unsafe { CreateIpForwardEntry2(&row) };
+        if retry == 0 {
+            return Ok(Some(row));
+        }
+        return Err(format!(
+            "CreateIpForwardEntry2({prefix}/{prefix_len}) still conflicts after replace (error {retry}); \
+             another adapter owns this prefix or a stale route is stuck"
+        ));
+    }
+    Err(format!(
+        "CreateIpForwardEntry2({prefix}/{prefix_len}) failed (error {status})"
+    ))
+}
+
+/// WireGuardNT only initiates a handshake when there is outbound traffic for the peer.
+/// Send a throwaway datagram through the tunnel so the initiator fires immediately instead
+/// of waiting for the 25 s persistent-keepalive timer.
+fn trigger_handshake() {
+    if let Ok(sock) = std::net::UdpSocket::bind(("0.0.0.0", 0)) {
+        let _ = sock.set_write_timeout(Some(Duration::from_millis(200)));
+        for _ in 0..3 {
+            let _ = sock.send_to(&[0u8; 8], ("1.1.1.1", 53));
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -265,6 +358,11 @@ impl ActiveTunnel {
             .map_err(|_| format!("Invalid server IPv4 address: {}", server.station))?;
 
         let dll = WgDll::load()?;
+        // Hook the driver logger before creating the adapter so driver messages
+        // (handshake sent / no response / invalid peer, etc.) are captured from line one.
+        unsafe {
+            (dll.set_logger)(Some(wg_log_callback));
+        }
         // Capture physical default route BEFORE touching adapter or routes.
         let (orig_luid, orig_nh) = get_best_route_v4(server_ip)?;
 
@@ -286,6 +384,11 @@ impl ActiveTunnel {
             routes: Vec::with_capacity(3),
             killswitch: None,
         };
+
+        // Turn on driver logging for this adapter (WIREGUARD_ADAPTER_LOG_ON = 1).
+        unsafe {
+            (tunnel.dll.set_adapter_logging)(tunnel.adapter, 1);
+        }
 
         let mut luid: NET_LUID_LH = unsafe { zeroed() };
         unsafe {
@@ -407,8 +510,9 @@ impl ActiveTunnel {
             tunnel.killswitch = Some(WfpKillSwitch::enable(luid_u64, server_ip, WIREGUARD_PORT)?);
         }
 
-        // 7. Wait briefly for initial WireGuard handshake while honoring cancel.
-        for _ in 0..16 {
+        // 7. Kick the handshake with a throwaway datagram, then wait for it while honoring cancel.
+        trigger_handshake();
+        for i in 0..16 {
             if cancel.load(Ordering::SeqCst) {
                 return Err("Cancelled".to_string());
             }
@@ -416,6 +520,10 @@ impl ActiveTunnel {
                 if st.handshake_ok {
                     break;
                 }
+            }
+            if i == 3 || i == 9 {
+                // Retry the trigger if the first packets went out before the routes settled.
+                trigger_handshake();
             }
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -447,11 +555,11 @@ impl ActiveTunnel {
             }
             let min_size = size_of::<WireGuardInterface>() + size_of::<WireGuardPeer>();
             if (size as usize) < min_size {
-                return Err(0);
+                return Err(ERROR_INVALID_DATA);
             }
             let iface = unsafe { &*(buf.as_ptr() as *const WireGuardInterface) };
             if iface.peers_count < 1 {
-                return Err(0);
+                return Err(ERROR_INVALID_DATA);
             }
             let peer = unsafe {
                 &*((buf.as_ptr() as *const u8).add(size_of::<WireGuardInterface>())
