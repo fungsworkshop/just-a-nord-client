@@ -1,7 +1,11 @@
 mod cred_store;
 mod crypto;
+mod elevate;
+mod firewall;
 mod json;
 mod nord_api;
+mod oauth_cb;
+mod tray;
 mod wg;
 mod winhttp;
 
@@ -14,15 +18,18 @@ fn print_usage() {
         "nordlite — Just a NordVPN Client (Windows WireGuardNT)\n\
          \n\
          USAGE:\n\
-         \x20 nordlite login                      OAuth browser login (default, paste exchange_token)\n\
-         \x20 nordlite login --token <TOKEN>      Login with NordVPN Access Token\n\
-         \x20 nordlite logout                     Remove saved credentials\n\
-         \x20 nordlite dedicated                  List Dedicated IP server(s) on your account\n\
-         \x20 nordlite connect [country]          Connect to recommended server (e.g. tw, jp, us)\n\
-         \x20 nordlite connect --dedicated        Connect in Dedicated IP mode\n\
-         \x20 nordlite connect --server-id <ID>   Connect to a specific server ID\n\
-         \x20 nordlite disconnect                 Stop active nordlite adapter\n\
-         \x20 nordlite status                     Show tunnel status & byte counters\n"
+         \x20 nordlite login                           OAuth browser login (auto nordvpn:// callback)\n\
+         \x20 nordlite login --token <TOKEN>           Login with NordVPN Access Token\n\
+         \x20 nordlite login --manual                  OAuth login (paste exchange_token manually)\n\
+         \x20 nordlite logout                          Remove saved credentials\n\
+         \x20 nordlite dedicated                       List Dedicated IP server(s) on your account\n\
+         \x20 nordlite connect [country] [--no-killswitch]\n\
+         \x20 nordlite connect --dedicated [--no-killswitch]\n\
+         \x20 nordlite connect --server-id <ID> [--no-killswitch]\n\
+         \x20 nordlite tray                            Launch minimal Win32 system tray UI\n\
+         \x20 nordlite disconnect                      Stop active nordlite adapter & kill switch\n\
+         \x20 nordlite reset-firewall                  Emergency restore firewall outbound policy\n\
+         \x20 nordlite status                          Show tunnel status & byte counters\n"
     );
 }
 
@@ -49,6 +56,15 @@ fn read_line_prompt(prompt: &str) -> Result<String, String> {
     Ok(buf.trim().to_string())
 }
 
+fn ensure_admin(full_args: &[String]) -> Result<bool, String> {
+    if elevate::is_elevated() {
+        return Ok(true);
+    }
+    println!("Requesting Administrator privileges (UAC)...");
+    elevate::relaunch_as_admin(full_args)?;
+    Ok(false)
+}
+
 fn cmd_login(args: &[String]) -> Result<(), String> {
     let http = WinHttpClient;
 
@@ -58,14 +74,48 @@ fn cmd_login(args: &[String]) -> Result<(), String> {
             .ok_or("missing token value after --token")?;
         tok.trim().to_string()
     } else {
+        let manual = args.iter().any(|a| a == "--manual");
+        let auto_cb = if !manual {
+            match oauth_cb::reg::register_handler() {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(oauth_cb::callback_file_path());
+                    true
+                }
+                Err(e) => {
+                    eprintln!("Warning: could not register nordvpn:// handler ({e}); falling back to manual paste.");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
         println!("Starting NordVPN OAuth login flow...");
         let session = nord_api::oauth_start(&http)?;
-        println!("\nOpen this URL in your browser and sign in:\n  {}\n", session.redirect_uri);
+        println!(
+            "\nOpen this URL in your browser and sign in:\n  {}\n",
+            session.redirect_uri
+        );
         open_browser(&session.redirect_uri);
-        let input = read_line_prompt(
-            "After signing in, paste the callback URL or exchange_token here: ",
-        )?;
-        nord_api::oauth_exchange(&http, &session, &input)?
+
+        let callback_input = if auto_cb {
+            println!("Waiting for automatic browser callback (timeout 180s)...");
+            let received = oauth_cb::wait_for_callback(180);
+            oauth_cb::reg::unregister_handler();
+            match received {
+                Some(url) => {
+                    println!("Callback received automatically!");
+                    url
+                }
+                None => read_line_prompt(
+                    "Timed out. Paste the callback URL or exchange_token here: ",
+                )?,
+            }
+        } else {
+            read_line_prompt("After signing in, paste the callback URL or exchange_token here: ")?
+        };
+
+        nord_api::oauth_exchange(&http, &session, &callback_input)?
     };
 
     println!("Fetching NordLynx private key...");
@@ -80,6 +130,7 @@ fn cmd_login(args: &[String]) -> Result<(), String> {
 fn cmd_logout() {
     cred_store::delete(cred_store::TARGET_TOKEN);
     cred_store::delete(cred_store::TARGET_PRIVATE_KEY);
+    oauth_cb::reg::unregister_handler();
     println!("Saved credentials removed.");
 }
 
@@ -115,6 +166,7 @@ fn cmd_dedicated() -> Result<(), String> {
 fn cmd_connect(args: &[String]) -> Result<(), String> {
     let http = WinHttpClient;
     let private_key = cred_store::load(cred_store::TARGET_PRIVATE_KEY)?;
+    let killswitch = !args.iter().any(|a| a == "--no-killswitch");
 
     let server = if let Some(pos) = args.iter().position(|a| a == "--server-id") {
         let id_str = args
@@ -138,7 +190,10 @@ fn cmd_connect(args: &[String]) -> Result<(), String> {
         }
         nord_api::fetch_server_by_id(&http, first.server_id)?
     } else {
-        let country = args.first().map(String::as_str);
+        let country = args
+            .iter()
+            .find(|a| !a.starts_with('-'))
+            .map(String::as_str);
         nord_api::fetch_recommended_server(&http, country)?
     };
 
@@ -146,7 +201,7 @@ fn cmd_connect(args: &[String]) -> Result<(), String> {
         "Selected server: {} (id={}, ip={}, load={}%)",
         server.hostname, server.id, server.station, server.load
     );
-    wg::connect_and_wait(&private_key, &server)
+    wg::connect_and_wait(&private_key, &server, killswitch)
 }
 
 fn run() -> Result<(), String> {
@@ -158,14 +213,44 @@ fn run() -> Result<(), String> {
     let rest = &args[1..];
 
     match cmd {
+        "--oauth-callback" => {
+            let url = rest
+                .first()
+                .ok_or("missing callback URL after --oauth-callback")?;
+            oauth_cb::write_callback_url(url)
+        }
         "login" => cmd_login(rest),
         "logout" => {
             cmd_logout();
             Ok(())
         }
         "dedicated" => cmd_dedicated(),
-        "connect" => cmd_connect(rest),
-        "disconnect" => wg::disconnect_existing(),
+        "connect" => {
+            if !ensure_admin(&args)? {
+                return Ok(());
+            }
+            cmd_connect(rest)
+        }
+        "tray" => {
+            if !ensure_admin(&args)? {
+                return Ok(());
+            }
+            tray::run_tray()
+        }
+        "disconnect" => {
+            if !ensure_admin(&args)? {
+                return Ok(());
+            }
+            wg::disconnect_existing()
+        }
+        "reset-firewall" => {
+            if !ensure_admin(&args)? {
+                return Ok(());
+            }
+            firewall::disable_killswitch();
+            println!("Firewall outbound policy restored and nordlite Kill Switch rules removed.");
+            Ok(())
+        }
         "status" => wg::show_status(),
         "-h" | "--help" | "help" => {
             print_usage();

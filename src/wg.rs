@@ -216,7 +216,12 @@ mod win {
         }
     }
 
-    pub fn connect_and_wait(private_key_b64: &str, server: &ServerInfo) -> Result<(), String> {
+    pub fn connect_with_signal(
+        private_key_b64: &str,
+        server: &ServerInfo,
+        killswitch: bool,
+        stop_flag: &AtomicBool,
+    ) -> Result<(), String> {
         let priv_key = base64_decode_key32(private_key_b64)?;
         let pub_key = base64_decode_key32(&server.public_key)?;
         let server_ip: Ipv4Addr = server
@@ -227,6 +232,9 @@ mod win {
         let dll = WgDll::load()?;
         let name_w = wide(ADAPTER_NAME);
         let tunnel_w = wide("WireGuard");
+
+        // Ensure no stale kill-switch rules remain from a previous crash.
+        crate::firewall::disable_killswitch();
 
         let orig_route = get_original_route(server_ip);
 
@@ -301,10 +309,9 @@ mod win {
             ver & 0xffff
         );
 
-        // Assign tunnel address & NordVPN DNS.
         let addr_arg = format!("name={ADAPTER_NAME}");
         let iface_arg = format!("interface={ADAPTER_NAME}");
-        run_netsh(&[
+        if let Err(e) = run_netsh(&[
             "interface",
             "ipv4",
             "set",
@@ -313,7 +320,14 @@ mod win {
             "static",
             CLIENT_IPV4,
             "255.255.255.255",
-        ])?;
+        ]) {
+            unsafe {
+                (dll.set_adapter_state)(adapter, WIREGUARD_ADAPTER_STATE_DOWN);
+                (dll.close_adapter)(adapter);
+            }
+            return Err(e);
+        }
+
         if let Err(e) = run_netsh(&[
             "interface",
             "ipv4",
@@ -340,7 +354,6 @@ mod win {
             eprintln!("Warning: DNS 2 setup failed: {e}");
         }
 
-        // Bypass VPN server endpoint via original physical gateway + interface.
         let server_str = server_ip.to_string();
         if let Some((gw, if_idx)) = orig_route {
             let gw_str = gw.to_string();
@@ -356,11 +369,8 @@ mod win {
             ]) {
                 eprintln!("Warning: endpoint bypass route failed: {e}");
             }
-        } else {
-            eprintln!("Warning: could not determine original gateway for {server_str}");
         }
 
-        // Split default route bound explicitly to the nordlite point-to-point interface.
         let r1 = run_netsh(&[
             "interface",
             "ipv4",
@@ -396,8 +406,15 @@ mod win {
             return Err(format!("Failed to install VPN routes: {e}"));
         }
 
-        // Set interface metric low so Windows prefers VPN DNS & routes.
         let _ = run_netsh(&["interface", "ipv4", "set", "interface", &iface_arg, "metric=1"]);
+
+        if killswitch {
+            if let Err(e) =
+                crate::firewall::enable_killswitch(&server_str, WIREGUARD_PORT, ADAPTER_NAME)
+            {
+                eprintln!("Warning: Kill Switch failed to enable: {e}");
+            }
+        }
 
         println!(
             "Routes active via '{ADAPTER_NAME}' (server {}:{}). Checking handshake...",
@@ -406,6 +423,9 @@ mod win {
 
         let mut established = false;
         for _ in 0..20 {
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
             if let Some((tx, rx, hs)) = read_peer_stats(&dll, adapter) {
                 if hs > 0 {
                     println!("Handshake established! (tx={tx} B, rx={rx} B)");
@@ -415,10 +435,10 @@ mod win {
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        if !established {
+        if !established && !stop_flag.load(Ordering::SeqCst) {
             if let Some((tx, rx, _)) = read_peer_stats(&dll, adapter) {
                 eprintln!(
-                    "Warning: handshake still pending after 5s (tx={tx} B, rx={rx} B). Check firewall/UDP {WIREGUARD_PORT} or if another device is using this Dedicated IP."
+                    "Warning: handshake still pending after 5s (tx={tx} B, rx={rx} B)."
                 );
             }
         }
@@ -428,16 +448,14 @@ mod win {
             server.hostname, server.station, WIREGUARD_PORT
         );
 
-        STOP_FLAG.store(false, Ordering::SeqCst);
-        unsafe {
-            SetConsoleCtrlHandler(Some(ctrl_handler), 1);
-        }
-
-        while !STOP_FLAG.load(Ordering::SeqCst) {
+        while !stop_flag.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
 
         println!("\nDisconnecting...");
+        if killswitch {
+            crate::firewall::disable_killswitch();
+        }
         let _ = run_netsh(&["interface", "ipv4", "delete", "route", "0.0.0.0/1", &iface_arg, "store=active"]);
         let _ = run_netsh(&["interface", "ipv4", "delete", "route", "128.0.0.0/1", &iface_arg, "store=active"]);
         if orig_route.is_some() {
@@ -452,7 +470,20 @@ mod win {
         Ok(())
     }
 
+    pub fn connect_and_wait(
+        private_key_b64: &str,
+        server: &ServerInfo,
+        killswitch: bool,
+    ) -> Result<(), String> {
+        STOP_FLAG.store(false, Ordering::SeqCst);
+        unsafe {
+            SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+        }
+        connect_with_signal(private_key_b64, server, killswitch, &STOP_FLAG)
+    }
+
     pub fn disconnect_existing() -> Result<(), String> {
+        crate::firewall::disable_killswitch();
         let dll = WgDll::load()?;
         let name_w = wide(ADAPTER_NAME);
         let adapter = unsafe { (dll.open_adapter)(name_w.as_ptr()) };
@@ -480,27 +511,13 @@ mod win {
             return Ok(());
         }
 
-        let mut buf = vec![0u8; 4096];
-        let mut size = buf.len() as u32;
-        let ok = unsafe {
-            (dll.get_config)(
-                adapter,
-                buf.as_mut_ptr() as *mut WireGuardInterface,
-                &mut size,
-            )
-        };
-        if ok != 0 && size as usize >= core::mem::size_of::<SinglePeerConfig>() {
-            let cfg = unsafe { &*(buf.as_ptr() as *const SinglePeerConfig) };
+        if let Some((tx, rx, hs)) = read_peer_stats(&dll, adapter) {
             println!("Status: connected ({ADAPTER_NAME})");
-            println!("  TX bytes: {}", cfg.peer.tx_bytes);
-            println!("  RX bytes: {}", cfg.peer.rx_bytes);
+            println!("  TX bytes: {tx}");
+            println!("  RX bytes: {rx}");
             println!(
                 "  Last handshake: {}",
-                if cfg.peer.last_handshake > 0 {
-                    "established"
-                } else {
-                    "pending"
-                }
+                if hs > 0 { "established" } else { "pending" }
             );
         } else {
             println!("Status: adapter active (no peer stats available)");
@@ -515,10 +532,24 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{connect_and_wait, disconnect_existing, show_status};
+pub use win::{connect_and_wait, connect_with_signal, disconnect_existing, show_status};
 
 #[cfg(not(windows))]
-pub fn connect_and_wait(_private_key_b64: &str, _server: &ServerInfo) -> Result<(), String> {
+pub fn connect_and_wait(
+    _private_key_b64: &str,
+    _server: &ServerInfo,
+    _killswitch: bool,
+) -> Result<(), String> {
+    Err("WireGuardNT is only available on Windows".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn connect_with_signal(
+    _private_key_b64: &str,
+    _server: &ServerInfo,
+    _killswitch: bool,
+    _stop_flag: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
     Err("WireGuardNT is only available on Windows".to_string())
 }
 
