@@ -472,7 +472,16 @@ impl ActiveTunnel {
             iface_row.UseAutomaticMetric = 0;
             iface_row.Metric = 1;
             iface_row.NlMtu = 1420;
-            let _ = unsafe { SetIpInterfaceEntry(&mut iface_row) };
+            let st = unsafe { SetIpInterfaceEntry(&mut iface_row) };
+            driver_log_line(
+                "app",
+                &format!(
+                    "interface metric=1 mtu=1420 -> SetIpInterfaceEntry status={st}, mtu now={}",
+                    iface_row.NlMtu
+                ),
+            );
+        } else {
+            driver_log_line("app", "GetIpInterfaceEntry failed for tunnel adapter");
         }
 
         // 3. Configure NordVPN DNS servers natively on the adapter GUID.
@@ -483,7 +492,10 @@ impl ActiveTunnel {
             dns_settings.Version = DNS_INTERFACE_SETTINGS_VERSION1;
             dns_settings.Flags = DNS_SETTING_NAMESERVER as u64;
             dns_settings.NameServer = dns_w.as_mut_ptr();
-            let _ = unsafe { SetInterfaceDnsSettings(guid, &dns_settings) };
+            let st = unsafe { SetInterfaceDnsSettings(guid, &dns_settings) };
+            driver_log_line("app", &format!("SetInterfaceDnsSettings status={st}"));
+        } else {
+            driver_log_line("app", "ConvertInterfaceLuidToGuid failed for tunnel adapter");
         }
 
         // 4. Configure WireGuard interface & peer.
@@ -556,6 +568,23 @@ impl ActiveTunnel {
                 server_ip, orig_luid_v, tunnel_luid_v, killswitch
             ),
         );
+
+        // Verify the kernel actually resolves internet traffic to the tunnel adapter.
+        match get_best_route_v4(Ipv4Addr::new(1, 1, 1, 1)) {
+            Ok((check_luid, _)) => {
+                let check_v = unsafe { check_luid.Value };
+                driver_log_line(
+                    "app",
+                    &format!(
+                        "route check 1.1.1.1 -> luid={} (tunnel luid={}, routing_ok={})",
+                        check_v,
+                        tunnel_luid_v,
+                        check_v == tunnel_luid_v
+                    ),
+                );
+            }
+            Err(e) => driver_log_line("app", &format!("route check 1.1.1.1 failed: {e}")),
+        }
 
         // 6. Enable dynamic WFP Kill Switch + IPv6/DNS leak block if requested.
         if killswitch {
