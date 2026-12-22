@@ -20,7 +20,6 @@ mod win {
     use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute, MIB_IPFORWARDROW};
     use windows_sys::Win32::Networking::WinSock::{AF_INET, IN_ADDR, SOCKADDR_IN, SOCKADDR_INET};
-    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
     const WIREGUARD_KEY_LENGTH: usize = 32;
@@ -34,13 +33,6 @@ mod win {
     const WIREGUARD_PEER_HAS_PERSISTENT_KEEPALIVE: u32 = 1 << 2;
     const WIREGUARD_PEER_HAS_ENDPOINT: u32 = 1 << 3;
     const WIREGUARD_PEER_REPLACE_ALLOWED_IPS: u32 = 1 << 5;
-
-    static STOP_FLAG: AtomicBool = AtomicBool::new(false);
-
-    unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
-        STOP_FLAG.store(true, Ordering::SeqCst);
-        1
-    }
 
     #[repr(C, align(8))]
     #[derive(Clone, Copy)]
@@ -466,82 +458,12 @@ mod win {
             (dll.set_adapter_state)(adapter, WIREGUARD_ADAPTER_STATE_DOWN);
             (dll.close_adapter)(adapter);
         }
-        println!("Disconnected.");
-        Ok(())
-    }
-
-    pub fn connect_and_wait(
-        private_key_b64: &str,
-        server: &ServerInfo,
-        killswitch: bool,
-    ) -> Result<(), String> {
-        STOP_FLAG.store(false, Ordering::SeqCst);
-        unsafe {
-            SetConsoleCtrlHandler(Some(ctrl_handler), 1);
-        }
-        connect_with_signal(private_key_b64, server, killswitch, &STOP_FLAG)
-    }
-
-    pub fn disconnect_existing() -> Result<(), String> {
-        crate::firewall::disable_killswitch();
-        let dll = WgDll::load()?;
-        let name_w = wide(ADAPTER_NAME);
-        let adapter = unsafe { (dll.open_adapter)(name_w.as_ptr()) };
-        if adapter.is_null() {
-            println!("No active '{ADAPTER_NAME}' adapter found.");
-            return Ok(());
-        }
-        let iface_arg = format!("interface={ADAPTER_NAME}");
-        let _ = run_netsh(&["interface", "ipv4", "delete", "route", "0.0.0.0/1", &iface_arg, "store=active"]);
-        let _ = run_netsh(&["interface", "ipv4", "delete", "route", "128.0.0.0/1", &iface_arg, "store=active"]);
-        unsafe {
-            (dll.set_adapter_state)(adapter, WIREGUARD_ADAPTER_STATE_DOWN);
-            (dll.close_adapter)(adapter);
-        }
-        println!("Adapter '{ADAPTER_NAME}' stopped.");
-        Ok(())
-    }
-
-    pub fn show_status() -> Result<(), String> {
-        let dll = WgDll::load()?;
-        let name_w = wide(ADAPTER_NAME);
-        let adapter = unsafe { (dll.open_adapter)(name_w.as_ptr()) };
-        if adapter.is_null() {
-            println!("Status: disconnected");
-            return Ok(());
-        }
-
-        if let Some((tx, rx, hs)) = read_peer_stats(&dll, adapter) {
-            println!("Status: connected ({ADAPTER_NAME})");
-            println!("  TX bytes: {tx}");
-            println!("  RX bytes: {rx}");
-            println!(
-                "  Last handshake: {}",
-                if hs > 0 { "established" } else { "pending" }
-            );
-        } else {
-            println!("Status: adapter active (no peer stats available)");
-        }
-
-        unsafe {
-            let _ = null_mut::<c_void>();
-            (dll.close_adapter)(adapter);
-        }
         Ok(())
     }
 }
 
 #[cfg(windows)]
-pub use win::{connect_and_wait, connect_with_signal, disconnect_existing, show_status};
-
-#[cfg(not(windows))]
-pub fn connect_and_wait(
-    _private_key_b64: &str,
-    _server: &ServerInfo,
-    _killswitch: bool,
-) -> Result<(), String> {
-    Err("WireGuardNT is only available on Windows".to_string())
-}
+pub use win::connect_with_signal;
 
 #[cfg(not(windows))]
 pub fn connect_with_signal(
@@ -550,15 +472,5 @@ pub fn connect_with_signal(
     _killswitch: bool,
     _stop_flag: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
-    Err("WireGuardNT is only available on Windows".to_string())
-}
-
-#[cfg(not(windows))]
-pub fn disconnect_existing() -> Result<(), String> {
-    Err("WireGuardNT is only available on Windows".to_string())
-}
-
-#[cfg(not(windows))]
-pub fn show_status() -> Result<(), String> {
     Err("WireGuardNT is only available on Windows".to_string())
 }

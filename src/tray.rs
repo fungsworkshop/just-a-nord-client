@@ -46,6 +46,7 @@ mod win {
     const IDM_CONNECT: usize = 202;
     const IDM_DISCONNECT: usize = 203;
     const IDM_KILLSWITCH: usize = 204;
+    const IDM_RESET_FW: usize = 205;
     const IDM_EXIT: usize = 299;
 
     const PROFILES: &[(&str, bool, Option<&str>)] = &[
@@ -277,6 +278,9 @@ mod win {
             let ks_w = wide("Kill Switch + IPv6 Block");
             AppendMenuW(menu, ks_flags, IDM_KILLSWITCH, ks_w.as_ptr());
 
+            let fw_w = wide("Reset Firewall");
+            AppendMenuW(menu, MF_STRING, IDM_RESET_FW, fw_w.as_ptr());
+
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let exit_w = wide("Exit");
             AppendMenuW(menu, MF_STRING, IDM_EXIT, exit_w.as_ptr());
@@ -446,6 +450,10 @@ mod win {
                             settings::save(&st.settings);
                         }
                         refresh_ui(hwnd);
+                    }
+                    IDM_RESET_FW => {
+                        crate::firewall::disable_killswitch();
+                        post_status("Firewall reset to default.".to_string(), false, false);
                     }
                     IDM_EXIT => {
                         if !STATE.is_null() {

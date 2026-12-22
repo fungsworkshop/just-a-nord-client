@@ -123,9 +123,8 @@ echo [OK] Build complete!
 echo      %OUT_DIR%\nordlite.exe   (%SIZE% bytes)
 echo      %OUT_DIR%\wireguard.dll
 echo.
-echo Run as Administrator:
-echo      %OUT_DIR%\nordlite.exe login
-echo      %OUT_DIR%\nordlite.exe connect --dedicated
+echo Double-click or run:
+echo      %OUT_DIR%\nordlite.exe
 exit /b 0
 
 :download_file
