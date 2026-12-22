@@ -129,6 +129,11 @@ unsafe extern "system" fn wg_log_callback(level: u32, _timestamp: u64, message: 
         1 => "warn",
         _ => "err",
     };
+    driver_log_line(tag, &text);
+}
+
+/// Record one diagnostic line (driver message or app-side note) in the ring buffer + log file.
+fn driver_log_line(tag: &str, text: &str) {
     let line = format!("[{tag}] {text}");
     if let Ok(mut log) = DRIVER_LOG.lock() {
         if log.len() >= DRIVER_LOG_MAX_LINES {
@@ -137,6 +142,13 @@ unsafe extern "system" fn wg_log_callback(level: u32, _timestamp: u64, message: 
         log.push(line.clone());
     }
     append_driver_log_file(&line);
+}
+
+/// Path of the diagnostic log file, for showing in errors/UI.
+pub fn driver_log_path() -> Option<std::path::PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|base| std::path::Path::new(&base).join("nordlite").join("driver.log"))
 }
 
 fn append_driver_log_file(line: &str) {
@@ -363,6 +375,16 @@ impl ActiveTunnel {
         unsafe {
             (dll.set_logger)(Some(wg_log_callback));
         }
+        driver_log_line(
+            "app",
+            &format!(
+                "logger attached, nordlite {} -> {} ({}) port {}",
+                env!("CARGO_PKG_VERSION"),
+                server.hostname,
+                server_ip,
+                WIREGUARD_PORT
+            ),
+        );
         // Capture physical default route BEFORE touching adapter or routes.
         let (orig_luid, orig_nh) = get_best_route_v4(server_ip)?;
 
@@ -504,6 +526,16 @@ impl ActiveTunnel {
             tunnel.routes.push(row);
         }
 
+        let orig_luid_v = unsafe { orig_luid.Value };
+        let tunnel_luid_v = unsafe { luid.Value };
+        driver_log_line(
+            "app",
+            &format!(
+                "routes installed: bypass /32 server={} on physical luid={}, split defaults on tunnel luid={}, killswitch={}",
+                server_ip, orig_luid_v, tunnel_luid_v, killswitch
+            ),
+        );
+
         // 6. Enable dynamic WFP Kill Switch + IPv6/DNS leak block if requested.
         if killswitch {
             let luid_u64 = unsafe { luid.Value };
@@ -529,6 +561,17 @@ impl ActiveTunnel {
         }
         if cancel.load(Ordering::SeqCst) {
             return Err("Cancelled".to_string());
+        }
+
+        match tunnel.stats() {
+            Ok(st) => driver_log_line(
+                "app",
+                &format!(
+                    "handshake wait done: ok={} tx={} rx={}",
+                    st.handshake_ok, st.tx_bytes, st.rx_bytes
+                ),
+            ),
+            Err(code) => driver_log_line("app", &format!("stats unavailable after wait: error {code}")),
         }
 
         Ok(tunnel)

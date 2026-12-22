@@ -785,11 +785,19 @@ unsafe extern "system" fn wnd_proc(
                         update_stats_timer(st);
                     }
                     Err(e) => {
-                        st.status_text = if e == "Cancelled" {
+                        let mut msg = if e == "Cancelled" {
                             "Disconnected".to_string()
                         } else {
                             format!("Error: {e}")
                         };
+                        if e != "Cancelled" {
+                            if let Some(p) = crate::wg::driver_log_path() {
+                                if p.exists() {
+                                    msg.push_str(&format!("  (log: {})", p.display()));
+                                }
+                            }
+                        }
+                        st.status_text = msg;
                         st.stats_text = "Idle".to_string();
                         update_stats_timer(st);
                     }
