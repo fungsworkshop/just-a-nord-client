@@ -1,26 +1,39 @@
 # Just a NordVPN Client (`nordlite`)
 
-Ultralightweight pure **Windows GUI** NordVPN client written in Rust using **WireGuardNT** (`wireguard.dll`), **WinHTTP**, **BCrypt**, **Windows Credential Manager**, and native **Win32 UI**.
+100% native, ultralightweight **Windows GUI** NordVPN client rewritten from scratch in Rust — **zero CLI, zero console window, zero subprocesses, zero idle threads**.
 
-- Target size: **< 500 KB** single `.exe` (Stable Rust, zero external runtime dependencies beyond `windows-sys` + `wireguard.dll`)
-- Pure GUI (`windows_subsystem = "windows"` — **no console window**)
-- **Minimize / close to system tray** (shield icon in notification area; left-click to restore, right-click for menu)
-- **Auto-saves settings to Registry** (`HKCU\Software\nordlite`)
-- **Automatic `nordvpn://` OAuth browser login** (`HKCU\Software\Classes\nordvpn`, no manual copy-paste)
-- **Dedicated IP mode** & country presets (`tw`, `jp`, `hk`, `sg`, `us`)
-- **Kill Switch + IPv6 leak protection** (Windows Firewall rules, toggleable in GUI/tray, plus `Reset Firewall` in tray menu)
-- **Automatic UAC elevation** on launch
-- Official `wireguard.dll` (amd64, v0.10.1) included under `deps/wireguard-nt/`
+- **Sub-500 KB single `.exe`** (Stable Rust, only `windows-sys` + official `wireguard.dll`)
+- **Zero subprocesses**: no `netsh.exe`, `route.exe`, `powershell.exe`, or `rundll32.exe`
+  - Direct **WireGuardNT** (`wireguard.dll`) kernel-mode tunnel
+  - Native **IpHelper** (`iphlpapi.dll`) for IP address, metric/MTU, DNS, and routes
+  - Native **Windows Filtering Platform (WFP)** (`fwpuclnt.dll`) dynamic-session Kill Switch + IPv6 & DNS leak block (automatically cleared by the Windows kernel on exit, crash, or power loss)
+  - Direct **`ShellExecuteW`** for browser launch and UAC elevation
+- **Zero idle threads & low memory**:
+  - Single message-pump thread while connected (WireGuardNT sockets live in the kernel/process)
+  - 2s live RX/TX/handshake stats timer runs **only** while connected and visible
+  - Working-set memory trim (`SetProcessWorkingSetSize`) on minimize/hide to tray
+- **100% native Win32 GUI**:
+  - Common Controls v6 + `PerMonitorV2` DPI scaling + native Segoe UI font
+  - Single-instance mutex (re-launching restores the existing window)
+  - Minimize / close to system tray (shield icon; left-click restores, right-click menu)
+  - **OAuth Login** (auto `nordvpn://` callback via `WM_COPYDATA` with zero temp files, plus **Paste Callback** fallback button)
+  - **Access Token Login** (masked native modal dialog) & **Logout**
+  - **Dedicated IP mode**, **Fastest (Auto)**, and country presets (`tw`, `jp`, `hk`, `sg`, `us`, `gb`, `de`, `nl`, `ca`, `au`)
+  - **Auto-connect on launch** toggle
+  - Settings auto-saved to **`HKCU\Software\nordlite`** (`ProfileIndex`, `KillSwitch`, `MinimizeToTray`, `AutoConnect`)
+  - Credentials stored securely in **Windows Credential Manager**
 
 ## Quick Start (Windows)
 
-1. Run `build.bat` (self-bootstrapping: automatically installs Rust, MSVC Build Tools, and WireGuardNT DLL if missing), or download `prebuilt/nordlite.exe` + `deps/wireguard-nt/wireguard.dll` into the same folder.
-2. Double-click **`dist\nordlite.exe`** (automatically prompts for UAC).
-3. Click **`Login (OAuth)`** once, complete sign-in in your browser, then choose your location and click **`Connect`**.
+1. Run **`build.bat`** (self-bootstrapping: automatically installs Rust, MSVC Build Tools via `winget`, and WireGuardNT DLL if missing), or download `prebuilt/nordlite.exe` + `deps/wireguard-nt/wireguard.dll` into the same folder.
+   - Stable build: `build.bat`
+   - Optional nightly `build-std` build: `build.bat nightly`
+2. Double-click **`dist\nordlite.exe`** (prompts UAC once).
+3. Click **`OAuth Login`** (or **`Access Token`**) to sign in, pick your location (e.g. `Dedicated IP`), and click **`Connect`**.
 
 ## Notes
 
 - **Dedicated IP**: Over NordLynx/WireGuard, NordVPN allows **1 simultaneous connection** per Dedicated IP.
-- **Registry Settings**: Stored at `HKCU\Software\nordlite` (`ProfileIndex`, `KillSwitch`, `MinimizeToTray`).
-- **Security**: Your API token and `nordlynx_private_key` are stored in **Windows Credential Manager**, never written in plaintext to disk.
-- **Emergency Firewall Recovery**: Right-click the tray shield icon → **`Reset Firewall`**.
+- **Safety**: Because the Kill Switch uses a WFP **dynamic session** (`FWPM_SESSION_FLAG_DYNAMIC`), the Windows kernel automatically drops all `nordlite` firewall filters if the app closes, crashes, is terminated, or loses power — no manual firewall reset is ever needed.
+- **Manifest**: Embedded with `asInvoker` so browser-triggered `nordvpn://` callbacks never trigger an extra UAC prompt; the main GUI self-elevates via UAC only when needed.
+- **Building on Linux (cross-compile)**: Requires `x86_64-pc-windows-gnu` Rust target, `x86_64-w64-mingw32-gcc`, and `x86_64-w64-mingw32-windres`.

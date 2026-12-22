@@ -1,254 +1,336 @@
-//! Dynamic WireGuardNT (`wireguard.dll`) loader and tunnel lifecycle manager for Windows.
+//! Dynamic WireGuardNT (`wireguard.dll`) loader + native IpHelper RAII tunnel engine.
 
 use crate::crypto::base64_decode_key32;
+use crate::firewall::WfpKillSwitch;
 use crate::nord_api::ServerInfo;
+use core::ffi::c_void;
+use core::mem::{size_of, transmute, zeroed};
+use core::ptr::null;
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::net::Ipv4Addr;
+use std::time::Duration;
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, ERROR_OBJECT_ALREADY_EXISTS, HMODULE};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    ConvertInterfaceLuidToGuid, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
+    DeleteIpForwardEntry2, GetBestRoute2, GetIpInterfaceEntry, InitializeIpForwardEntry,
+    InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry, SetInterfaceDnsSettings,
+    SetIpInterfaceEntry, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1,
+    DNS_SETTING_NAMESERVER, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
+};
+use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows_sys::Win32::Networking::WinSock::{AF_INET, IN_ADDR, SOCKADDR_IN, SOCKADDR_INET};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 pub const ADAPTER_NAME: &str = "nordlite";
-pub const CLIENT_IPV4: &str = "10.5.0.2";
-pub const NORD_DNS_1: &str = "103.86.96.100";
-pub const NORD_DNS_2: &str = "103.86.99.100";
+pub const CLIENT_IPV4: Ipv4Addr = Ipv4Addr::new(10, 5, 0, 2);
+pub const NORD_DNS: &str = "103.86.96.100,103.86.99.100";
 pub const WIREGUARD_PORT: u16 = 51820;
 
-#[cfg(windows)]
-mod win {
-    use super::*;
-    use core::ffi::c_void;
-    use core::ptr::{null, null_mut};
-    use std::net::Ipv4Addr;
-    use std::process::Command;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
-    use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute, MIB_IPFORWARDROW};
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, IN_ADDR, SOCKADDR_IN, SOCKADDR_INET};
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+const WIREGUARD_KEY_LENGTH: usize = 32;
+const WIREGUARD_ADAPTER_STATE_DOWN: u32 = 0;
+const WIREGUARD_ADAPTER_STATE_UP: u32 = 1;
 
-    const WIREGUARD_KEY_LENGTH: usize = 32;
-    const WIREGUARD_ADAPTER_STATE_DOWN: u32 = 0;
-    const WIREGUARD_ADAPTER_STATE_UP: u32 = 1;
+const WIREGUARD_INTERFACE_HAS_PRIVATE_KEY: u32 = 1 << 1;
+const WIREGUARD_INTERFACE_REPLACE_PEERS: u32 = 1 << 3;
 
-    const WIREGUARD_INTERFACE_HAS_PRIVATE_KEY: u32 = 1 << 1;
-    const WIREGUARD_INTERFACE_REPLACE_PEERS: u32 = 1 << 3;
+const WIREGUARD_PEER_HAS_PUBLIC_KEY: u32 = 1 << 0;
+const WIREGUARD_PEER_HAS_PERSISTENT_KEEPALIVE: u32 = 1 << 2;
+const WIREGUARD_PEER_HAS_ENDPOINT: u32 = 1 << 3;
+const WIREGUARD_PEER_REPLACE_ALLOWED_IPS: u32 = 1 << 5;
 
-    const WIREGUARD_PEER_HAS_PUBLIC_KEY: u32 = 1 << 0;
-    const WIREGUARD_PEER_HAS_PERSISTENT_KEEPALIVE: u32 = 1 << 2;
-    const WIREGUARD_PEER_HAS_ENDPOINT: u32 = 1 << 3;
-    const WIREGUARD_PEER_REPLACE_ALLOWED_IPS: u32 = 1 << 5;
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct WireGuardAllowedIp {
+    address: [u8; 16],
+    address_family: u16,
+    cidr: u8,
+}
 
-    #[repr(C, align(8))]
-    #[derive(Clone, Copy)]
-    struct WireGuardAllowedIp {
-        address: [u8; 16],
-        address_family: u16,
-        cidr: u8,
-    }
+#[repr(C, align(8))]
+struct WireGuardPeer {
+    flags: u32,
+    reserved: u32,
+    public_key: [u8; WIREGUARD_KEY_LENGTH],
+    preshared_key: [u8; WIREGUARD_KEY_LENGTH],
+    persistent_keepalive: u16,
+    endpoint: SOCKADDR_INET,
+    tx_bytes: u64,
+    rx_bytes: u64,
+    last_handshake: u64,
+    allowed_ips_count: u32,
+}
 
-    #[repr(C, align(8))]
-    struct WireGuardPeer {
-        flags: u32,
-        reserved: u32,
-        public_key: [u8; WIREGUARD_KEY_LENGTH],
-        preshared_key: [u8; WIREGUARD_KEY_LENGTH],
-        persistent_keepalive: u16,
-        endpoint: SOCKADDR_INET,
-        tx_bytes: u64,
-        rx_bytes: u64,
-        last_handshake: u64,
-        allowed_ips_count: u32,
-    }
+#[repr(C, align(8))]
+struct WireGuardInterface {
+    flags: u32,
+    listen_port: u16,
+    private_key: [u8; WIREGUARD_KEY_LENGTH],
+    public_key: [u8; WIREGUARD_KEY_LENGTH],
+    peers_count: u32,
+}
 
-    #[repr(C, align(8))]
-    struct WireGuardInterface {
-        flags: u32,
-        listen_port: u16,
-        private_key: [u8; WIREGUARD_KEY_LENGTH],
-        public_key: [u8; WIREGUARD_KEY_LENGTH],
-        peers_count: u32,
-    }
+#[repr(C, align(8))]
+struct SinglePeerConfig {
+    iface: WireGuardInterface,
+    peer: WireGuardPeer,
+    allowed_ip: WireGuardAllowedIp,
+}
 
-    #[repr(C, align(8))]
-    struct SinglePeerConfig {
-        iface: WireGuardInterface,
-        peer: WireGuardPeer,
-        allowed_ip: WireGuardAllowedIp,
-    }
+type AdapterHandle = *mut c_void;
+type CreateAdapterFn =
+    unsafe extern "system" fn(*const u16, *const u16, *const c_void) -> AdapterHandle;
+type CloseAdapterFn = unsafe extern "system" fn(AdapterHandle);
+type GetAdapterLuidFn = unsafe extern "system" fn(AdapterHandle, *mut NET_LUID_LH);
+type SetAdapterStateFn = unsafe extern "system" fn(AdapterHandle, u32) -> i32;
+type SetConfigFn =
+    unsafe extern "system" fn(AdapterHandle, *const WireGuardInterface, u32) -> i32;
+type GetConfigFn =
+    unsafe extern "system" fn(AdapterHandle, *mut WireGuardInterface, *mut u32) -> i32;
 
-    type AdapterHandle = *mut c_void;
-    type CreateAdapterFn =
-        unsafe extern "system" fn(*const u16, *const u16, *const c_void) -> AdapterHandle;
-    type OpenAdapterFn = unsafe extern "system" fn(*const u16) -> AdapterHandle;
-    type CloseAdapterFn = unsafe extern "system" fn(AdapterHandle);
-    type SetAdapterStateFn = unsafe extern "system" fn(AdapterHandle, u32) -> i32;
-    type SetConfigFn =
-        unsafe extern "system" fn(AdapterHandle, *const WireGuardInterface, u32) -> i32;
-    type GetConfigFn =
-        unsafe extern "system" fn(AdapterHandle, *mut WireGuardInterface, *mut u32) -> i32;
-    type GetDriverVersionFn = unsafe extern "system" fn() -> u32;
+struct WgDll {
+    module: HMODULE,
+    create_adapter: CreateAdapterFn,
+    close_adapter: CloseAdapterFn,
+    get_adapter_luid: GetAdapterLuidFn,
+    set_adapter_state: SetAdapterStateFn,
+    set_config: SetConfigFn,
+    get_config: GetConfigFn,
+}
 
-    struct WgDll {
-        module: HMODULE,
-        create_adapter: CreateAdapterFn,
-        open_adapter: OpenAdapterFn,
-        close_adapter: CloseAdapterFn,
-        set_adapter_state: SetAdapterStateFn,
-        set_config: SetConfigFn,
-        get_config: GetConfigFn,
-        get_driver_version: GetDriverVersionFn,
-    }
+impl WgDll {
+    fn load() -> Result<Self, String> {
+        let dll_name = wide("wireguard.dll");
+        let module = unsafe { LoadLibraryW(dll_name.as_ptr()) };
+        if module.is_null() {
+            return Err(
+                "Failed to load wireguard.dll. Place wireguard.dll next to nordlite.exe."
+                    .to_string(),
+            );
+        }
 
-    impl WgDll {
-        fn load() -> Result<Self, String> {
-            let dll_name = wide("wireguard.dll");
-            let module = unsafe { LoadLibraryW(dll_name.as_ptr()) };
-            if module.is_null() {
-                return Err(
-                    "Failed to load wireguard.dll. Place wireguard.dll next to nordlite.exe."
-                        .to_string(),
-                );
-            }
-
-            unsafe {
-                let get_sym = |name: &[u8]| -> Result<*const c_void, String> {
-                    let p = GetProcAddress(module, name.as_ptr());
-                    match p {
-                        Some(f) => Ok(f as *const c_void),
-                        None => {
-                            FreeLibrary(module);
-                            Err(format!(
-                                "Missing export in wireguard.dll: {}",
-                                String::from_utf8_lossy(name)
-                            ))
-                        }
+        unsafe {
+            let get_sym = |name: &[u8]| -> Result<*const c_void, String> {
+                match GetProcAddress(module, name.as_ptr()) {
+                    Some(f) => Ok(f as *const c_void),
+                    None => {
+                        FreeLibrary(module);
+                        Err(format!(
+                            "Missing export in wireguard.dll: {}",
+                            String::from_utf8_lossy(name)
+                        ))
                     }
-                };
+                }
+            };
 
-                Ok(Self {
-                    module,
-                    create_adapter: core::mem::transmute(get_sym(b"WireGuardCreateAdapter\0")?),
-                    open_adapter: core::mem::transmute(get_sym(b"WireGuardOpenAdapter\0")?),
-                    close_adapter: core::mem::transmute(get_sym(b"WireGuardCloseAdapter\0")?),
-                    set_adapter_state: core::mem::transmute(get_sym(
-                        b"WireGuardSetAdapterState\0",
-                    )?),
-                    set_config: core::mem::transmute(get_sym(b"WireGuardSetConfiguration\0")?),
-                    get_config: core::mem::transmute(get_sym(b"WireGuardGetConfiguration\0")?),
-                    get_driver_version: core::mem::transmute(get_sym(
-                        b"WireGuardGetRunningDriverVersion\0",
-                    )?),
-                })
-            }
+            Ok(Self {
+                module,
+                create_adapter: transmute(get_sym(b"WireGuardCreateAdapter\0")?),
+                close_adapter: transmute(get_sym(b"WireGuardCloseAdapter\0")?),
+                get_adapter_luid: transmute(get_sym(b"WireGuardGetAdapterLUID\0")?),
+                set_adapter_state: transmute(get_sym(b"WireGuardSetAdapterState\0")?),
+                set_config: transmute(get_sym(b"WireGuardSetConfiguration\0")?),
+                get_config: transmute(get_sym(b"WireGuardGetConfiguration\0")?),
+            })
         }
     }
+}
 
-    impl Drop for WgDll {
-        fn drop(&mut self) {
+impl Drop for WgDll {
+    fn drop(&mut self) {
+        unsafe {
+            FreeLibrary(self.module);
+        }
+    }
+}
+
+pub struct TunnelStats {
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub handshake_ok: bool,
+}
+
+pub struct ActiveTunnel {
+    dll: WgDll,
+    adapter: AdapterHandle,
+    server: ServerInfo,
+    routes: Vec<MIB_IPFORWARD_ROW2>,
+    killswitch: Option<WfpKillSwitch>,
+}
+
+// AdapterHandle and WgDll are owned exclusively by ActiveTunnel and freed on Drop.
+unsafe impl Send for ActiveTunnel {}
+
+impl Drop for ActiveTunnel {
+    fn drop(&mut self) {
+        // 1. Remove dynamic WFP Kill Switch filters first so connectivity resumes cleanly.
+        self.killswitch = None;
+        // 2. Delete all routes we installed.
+        for row in self.routes.drain(..) {
             unsafe {
-                FreeLibrary(self.module);
+                DeleteIpForwardEntry2(&row);
             }
         }
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(core::iter::once(0)).collect()
-    }
-
-    fn run_netsh(args: &[&str]) -> Result<(), String> {
-        let out = Command::new("netsh")
-            .args(args)
-            .output()
-            .map_err(|e| format!("failed to run netsh: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return Err(format!("netsh {:?} failed: {} {}", args, stdout.trim(), stderr.trim()));
-        }
-        Ok(())
-    }
-
-    fn run_route(args: &[&str]) -> Result<(), String> {
-        let out = Command::new("route")
-            .args(args)
-            .output()
-            .map_err(|e| format!("failed to run route: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return Err(format!("route {:?} failed: {} {}", args, stdout.trim(), stderr.trim()));
-        }
-        Ok(())
-    }
-
-    fn get_original_route(dest: Ipv4Addr) -> Option<(Ipv4Addr, u32)> {
-        let dest_u32 = u32::from_ne_bytes(dest.octets());
-        let mut row: MIB_IPFORWARDROW = unsafe { core::mem::zeroed() };
-        let res = unsafe { GetBestRoute(dest_u32, 0, &mut row) };
-        if res == 0 {
-            let gw = Ipv4Addr::from(row.dwForwardNextHop.to_ne_bytes());
-            if gw != Ipv4Addr::UNSPECIFIED {
-                return Some((gw, row.dwForwardIfIndex));
+        // 3. Tear down the WireGuardNT adapter.
+        if !self.adapter.is_null() {
+            unsafe {
+                (self.dll.set_adapter_state)(self.adapter, WIREGUARD_ADAPTER_STATE_DOWN);
+                (self.dll.close_adapter)(self.adapter);
             }
+            self.adapter = core::ptr::null_mut();
         }
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+fn make_sockaddr_v4(ip: Ipv4Addr, port: u16) -> SOCKADDR_INET {
+    let mut sa: SOCKADDR_INET = unsafe { zeroed() };
+    sa.Ipv4 = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: port.to_be(),
+        sin_addr: IN_ADDR {
+            S_un: unsafe { transmute(ip.octets()) },
+        },
+        sin_zero: [0; 8],
+    };
+    sa
+}
+
+fn get_best_route_v4(dest: Ipv4Addr) -> Option<MIB_IPFORWARD_ROW2> {
+    let dest_sa = make_sockaddr_v4(dest, 0);
+    let mut best_route: MIB_IPFORWARD_ROW2 = unsafe { zeroed() };
+    let mut best_src: SOCKADDR_INET = unsafe { zeroed() };
+    let status = unsafe { GetBestRoute2(null(), 0, null(), &dest_sa, 0, &mut best_route, &mut best_src) };
+    if status == 0 {
+        Some(best_route)
+    } else {
         None
     }
+}
 
-    fn read_peer_stats(dll: &WgDll, adapter: AdapterHandle) -> Option<(u64, u64, u64)> {
-        let mut buf = vec![0u8; 4096];
-        let mut size = buf.len() as u32;
-        let ok = unsafe {
-            (dll.get_config)(
-                adapter,
-                buf.as_mut_ptr() as *mut WireGuardInterface,
-                &mut size,
-            )
-        };
-        if ok != 0 && size as usize >= core::mem::size_of::<SinglePeerConfig>() {
-            let cfg = unsafe { &*(buf.as_ptr() as *const SinglePeerConfig) };
-            Some((cfg.peer.tx_bytes, cfg.peer.rx_bytes, cfg.peer.last_handshake))
-        } else {
-            None
-        }
+fn add_route_v4(
+    luid: NET_LUID_LH,
+    prefix: Ipv4Addr,
+    prefix_len: u8,
+    next_hop: SOCKADDR_INET,
+    metric: u32,
+) -> Result<Option<MIB_IPFORWARD_ROW2>, String> {
+    let mut row: MIB_IPFORWARD_ROW2 = unsafe { zeroed() };
+    unsafe {
+        InitializeIpForwardEntry(&mut row);
     }
+    row.InterfaceLuid = luid;
+    row.DestinationPrefix.Prefix = make_sockaddr_v4(prefix, 0);
+    row.DestinationPrefix.PrefixLength = prefix_len;
+    row.NextHop = next_hop;
+    row.Metric = metric;
 
-    pub fn connect_with_signal(
+    let status = unsafe { CreateIpForwardEntry2(&row) };
+    if status == 0 {
+        Ok(Some(row))
+    } else if status == ERROR_OBJECT_ALREADY_EXISTS {
+        Ok(None)
+    } else {
+        Err(format!(
+            "CreateIpForwardEntry2({prefix}/{prefix_len}) failed (error {status})"
+        ))
+    }
+}
+
+impl ActiveTunnel {
+    pub fn connect(
         private_key_b64: &str,
-        server: &ServerInfo,
+        server: ServerInfo,
         killswitch: bool,
-        stop_flag: &AtomicBool,
-    ) -> Result<(), String> {
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
         let priv_key = base64_decode_key32(private_key_b64)?;
         let pub_key = base64_decode_key32(&server.public_key)?;
         let server_ip: Ipv4Addr = server
             .station
             .parse()
-            .map_err(|_| format!("invalid server IPv4 address: {}", server.station))?;
+            .map_err(|_| format!("Invalid server IPv4 address: {}", server.station))?;
 
         let dll = WgDll::load()?;
+        // Capture physical default route BEFORE touching adapter or routes.
+        let orig_route = get_best_route_v4(server_ip);
+
         let name_w = wide(ADAPTER_NAME);
         let tunnel_w = wide("WireGuard");
-
-        // Ensure no stale kill-switch rules remain from a previous crash.
-        crate::firewall::disable_killswitch();
-
-        let orig_route = get_original_route(server_ip);
-
         let adapter = unsafe { (dll.create_adapter)(name_w.as_ptr(), tunnel_w.as_ptr(), null()) };
         if adapter.is_null() {
-            let err = unsafe { GetLastError() };
             return Err(format!(
-                "WireGuardCreateAdapter failed (error {err}). Are you running as Administrator?"
+                "WireGuardCreateAdapter failed (error {}). Run as Administrator.",
+                unsafe { GetLastError() }
             ));
         }
 
-        let octets = server_ip.octets();
-        let mut endpoint: SOCKADDR_INET = unsafe { core::mem::zeroed() };
-        endpoint.Ipv4 = SOCKADDR_IN {
-            sin_family: AF_INET,
-            sin_port: WIREGUARD_PORT.to_be(),
-            sin_addr: IN_ADDR {
-                S_un: unsafe { core::mem::transmute(octets) },
-            },
-            sin_zero: [0; 8],
+        // Wrap immediately so any early error or cancellation tears down cleanly via Drop.
+        let mut tunnel = Self {
+            dll,
+            adapter,
+            server,
+            routes: Vec::with_capacity(3),
+            killswitch: None,
         };
 
+        let mut luid: NET_LUID_LH = unsafe { zeroed() };
+        unsafe {
+            (tunnel.dll.get_adapter_luid)(tunnel.adapter, &mut luid);
+        }
+
+        // 1. Assign tunnel IPv4 address 10.5.0.2/32.
+        let mut addr_row: MIB_UNICASTIPADDRESS_ROW = unsafe { zeroed() };
+        unsafe {
+            InitializeUnicastIpAddressEntry(&mut addr_row);
+        }
+        addr_row.InterfaceLuid = luid;
+        addr_row.Address = make_sockaddr_v4(CLIENT_IPV4, 0);
+        addr_row.OnLinkPrefixLength = 32;
+        addr_row.DadState = 4; // IpDadStatePreferred
+        let status = unsafe { CreateUnicastIpAddressEntry(&addr_row) };
+        if status != 0 && status != ERROR_OBJECT_ALREADY_EXISTS {
+            return Err(format!("CreateUnicastIpAddressEntry failed (error {status})"));
+        }
+
+        // 2. Set IPv4 interface metric=1 and MTU=1420 (retry briefly while NDIS binds).
+        let mut iface_row: MIB_IPINTERFACE_ROW = unsafe { zeroed() };
+        unsafe {
+            InitializeIpInterfaceEntry(&mut iface_row);
+        }
+        iface_row.Family = AF_INET;
+        iface_row.InterfaceLuid = luid;
+        let mut got_iface = false;
+        for _ in 0..10 {
+            if unsafe { GetIpInterfaceEntry(&mut iface_row) } == 0 {
+                got_iface = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if got_iface {
+            iface_row.SitePrefixLength = 0; // Required for IPv4 SetIpInterfaceEntry.
+            iface_row.UseAutomaticMetric = 0;
+            iface_row.Metric = 1;
+            iface_row.NlMtu = 1420;
+            let _ = unsafe { SetIpInterfaceEntry(&mut iface_row) };
+        }
+
+        // 3. Configure NordVPN DNS servers natively on the adapter GUID.
+        let mut guid: GUID = unsafe { zeroed() };
+        if unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) } == 0 {
+            let mut dns_w = wide(NORD_DNS);
+            let mut dns_settings: DNS_INTERFACE_SETTINGS = unsafe { zeroed() };
+            dns_settings.Version = DNS_INTERFACE_SETTINGS_VERSION1;
+            dns_settings.Flags = DNS_SETTING_NAMESERVER as u64;
+            dns_settings.NameServer = dns_w.as_mut_ptr();
+            let _ = unsafe { SetInterfaceDnsSettings(guid, &dns_settings) };
+        }
+
+        // 4. Configure WireGuard interface & peer.
         let cfg = SinglePeerConfig {
             iface: WireGuardInterface {
                 flags: WIREGUARD_INTERFACE_HAS_PRIVATE_KEY | WIREGUARD_INTERFACE_REPLACE_PEERS,
@@ -266,7 +348,7 @@ mod win {
                 public_key: pub_key,
                 preshared_key: [0u8; WIREGUARD_KEY_LENGTH],
                 persistent_keepalive: 25,
-                endpoint,
+                endpoint: make_sockaddr_v4(server_ip, WIREGUARD_PORT),
                 tx_bytes: 0,
                 rx_bytes: 0,
                 last_handshake: 0,
@@ -279,198 +361,86 @@ mod win {
             },
         };
 
-        let cfg_bytes = core::mem::size_of::<SinglePeerConfig>() as u32;
-        let ok = unsafe { (dll.set_config)(adapter, &cfg.iface, cfg_bytes) };
+        let ok = unsafe {
+            (tunnel.dll.set_config)(tunnel.adapter, &cfg.iface, size_of::<SinglePeerConfig>() as u32)
+        };
         if ok == 0 {
-            let err = unsafe { GetLastError() };
-            unsafe { (dll.close_adapter)(adapter) };
-            return Err(format!("WireGuardSetConfiguration failed (error {err})"));
+            return Err(format!(
+                "WireGuardSetConfiguration failed (error {})",
+                unsafe { GetLastError() }
+            ));
         }
 
-        let ok = unsafe { (dll.set_adapter_state)(adapter, WIREGUARD_ADAPTER_STATE_UP) };
+        let ok = unsafe { (tunnel.dll.set_adapter_state)(tunnel.adapter, WIREGUARD_ADAPTER_STATE_UP) };
         if ok == 0 {
-            let err = unsafe { GetLastError() };
-            unsafe { (dll.close_adapter)(adapter) };
-            return Err(format!("WireGuardSetAdapterState(UP) failed (error {err})"));
+            return Err(format!(
+                "WireGuardSetAdapterState(UP) failed (error {})",
+                unsafe { GetLastError() }
+            ));
         }
 
-        let ver = unsafe { (dll.get_driver_version)() };
-        println!(
-            "WireGuardNT driver v{}.{} active.",
-            (ver >> 16) & 0xffff,
-            ver & 0xffff
-        );
-
-        let addr_arg = format!("name={ADAPTER_NAME}");
-        let iface_arg = format!("interface={ADAPTER_NAME}");
-        if let Err(e) = run_netsh(&[
-            "interface",
-            "ipv4",
-            "set",
-            "address",
-            &addr_arg,
-            "static",
-            CLIENT_IPV4,
-            "255.255.255.255",
-        ]) {
-            unsafe {
-                (dll.set_adapter_state)(adapter, WIREGUARD_ADAPTER_STATE_DOWN);
-                (dll.close_adapter)(adapter);
-            }
-            return Err(e);
-        }
-
-        if let Err(e) = run_netsh(&[
-            "interface",
-            "ipv4",
-            "set",
-            "dnsservers",
-            &addr_arg,
-            "static",
-            NORD_DNS_1,
-            "primary",
-            "validate=no",
-        ]) {
-            eprintln!("Warning: DNS 1 setup failed: {e}");
-        }
-        if let Err(e) = run_netsh(&[
-            "interface",
-            "ipv4",
-            "add",
-            "dnsservers",
-            &addr_arg,
-            NORD_DNS_2,
-            "index=2",
-            "validate=no",
-        ]) {
-            eprintln!("Warning: DNS 2 setup failed: {e}");
-        }
-
-        let server_str = server_ip.to_string();
-        if let Some((gw, if_idx)) = orig_route {
-            let gw_str = gw.to_string();
-            let if_str = if_idx.to_string();
-            if let Err(e) = run_route(&[
-                "add",
-                &server_str,
-                "mask",
-                "255.255.255.255",
-                &gw_str,
-                "IF",
-                &if_str,
-            ]) {
-                eprintln!("Warning: endpoint bypass route failed: {e}");
+        // 5. Install endpoint bypass route + split default routes (0.0.0.0/1 & 128.0.0.0/1).
+        if let Some(orig) = orig_route {
+            if let Some(row) = add_route_v4(orig.InterfaceLuid, server_ip, 32, orig.NextHop, 0)? {
+                tunnel.routes.push(row);
             }
         }
-
-        let r1 = run_netsh(&[
-            "interface",
-            "ipv4",
-            "add",
-            "route",
-            "0.0.0.0/1",
-            &iface_arg,
-            "nexthop=0.0.0.0",
-            "metric=1",
-            "store=active",
-        ]);
-        let r2 = run_netsh(&[
-            "interface",
-            "ipv4",
-            "add",
-            "route",
-            "128.0.0.0/1",
-            &iface_arg,
-            "nexthop=0.0.0.0",
-            "metric=1",
-            "store=active",
-        ]);
-        if let Err(e) = r1.and(r2) {
-            let _ = run_netsh(&["interface", "ipv4", "delete", "route", "0.0.0.0/1", &iface_arg, "store=active"]);
-            let _ = run_netsh(&["interface", "ipv4", "delete", "route", "128.0.0.0/1", &iface_arg, "store=active"]);
-            if orig_route.is_some() {
-                let _ = run_route(&["delete", &server_str]);
-            }
-            unsafe {
-                (dll.set_adapter_state)(adapter, WIREGUARD_ADAPTER_STATE_DOWN);
-                (dll.close_adapter)(adapter);
-            }
-            return Err(format!("Failed to install VPN routes: {e}"));
+        let zero_nh = make_sockaddr_v4(Ipv4Addr::UNSPECIFIED, 0);
+        if let Some(row) = add_route_v4(luid, Ipv4Addr::new(0, 0, 0, 0), 1, zero_nh, 0)? {
+            tunnel.routes.push(row);
+        }
+        if let Some(row) = add_route_v4(luid, Ipv4Addr::new(128, 0, 0, 0), 1, zero_nh, 0)? {
+            tunnel.routes.push(row);
         }
 
-        let _ = run_netsh(&["interface", "ipv4", "set", "interface", &iface_arg, "metric=1"]);
-
+        // 6. Enable dynamic WFP Kill Switch + IPv6/DNS leak block if requested.
         if killswitch {
-            if let Err(e) =
-                crate::firewall::enable_killswitch(&server_str, WIREGUARD_PORT, ADAPTER_NAME)
-            {
-                eprintln!("Warning: Kill Switch failed to enable: {e}");
-            }
+            let luid_u64 = unsafe { luid.Value };
+            tunnel.killswitch = Some(WfpKillSwitch::enable(luid_u64, server_ip, WIREGUARD_PORT)?);
         }
 
-        println!(
-            "Routes active via '{ADAPTER_NAME}' (server {}:{}). Checking handshake...",
-            server.station, WIREGUARD_PORT
-        );
-
-        let mut established = false;
-        for _ in 0..20 {
-            if stop_flag.load(Ordering::SeqCst) {
-                break;
+        // 7. Wait briefly for initial WireGuard handshake while honoring cancel.
+        for _ in 0..16 {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("Cancelled".to_string());
             }
-            if let Some((tx, rx, hs)) = read_peer_stats(&dll, adapter) {
-                if hs > 0 {
-                    println!("Handshake established! (tx={tx} B, rx={rx} B)");
-                    established = true;
+            if let Some(st) = tunnel.stats() {
+                if st.handshake_ok {
                     break;
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(250));
         }
-        if !established && !stop_flag.load(Ordering::SeqCst) {
-            if let Some((tx, rx, _)) = read_peer_stats(&dll, adapter) {
-                eprintln!(
-                    "Warning: handshake still pending after 5s (tx={tx} B, rx={rx} B)."
-                );
-            }
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Cancelled".to_string());
         }
 
-        println!(
-            "Connected to {} ({}:{}). Press Ctrl+C to disconnect.",
-            server.hostname, server.station, WIREGUARD_PORT
-        );
-
-        while !stop_flag.load(Ordering::SeqCst) {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-
-        println!("\nDisconnecting...");
-        if killswitch {
-            crate::firewall::disable_killswitch();
-        }
-        let _ = run_netsh(&["interface", "ipv4", "delete", "route", "0.0.0.0/1", &iface_arg, "store=active"]);
-        let _ = run_netsh(&["interface", "ipv4", "delete", "route", "128.0.0.0/1", &iface_arg, "store=active"]);
-        if orig_route.is_some() {
-            let _ = run_route(&["delete", &server_str]);
-        }
-
-        unsafe {
-            (dll.set_adapter_state)(adapter, WIREGUARD_ADAPTER_STATE_DOWN);
-            (dll.close_adapter)(adapter);
-        }
-        Ok(())
+        Ok(tunnel)
     }
-}
 
-#[cfg(windows)]
-pub use win::connect_with_signal;
+    pub fn stats(&self) -> Option<TunnelStats> {
+        let mut buf = [0u8; size_of::<SinglePeerConfig>() + 256];
+        let mut size = buf.len() as u32;
+        let ok = unsafe {
+            (self.dll.get_config)(
+                self.adapter,
+                buf.as_mut_ptr() as *mut WireGuardInterface,
+                &mut size,
+            )
+        };
+        if ok != 0 && size as usize >= size_of::<SinglePeerConfig>() {
+            let cfg = unsafe { &*(buf.as_ptr() as *const SinglePeerConfig) };
+            Some(TunnelStats {
+                tx_bytes: cfg.peer.tx_bytes,
+                rx_bytes: cfg.peer.rx_bytes,
+                handshake_ok: cfg.peer.last_handshake > 0,
+            })
+        } else {
+            None
+        }
+    }
 
-#[cfg(not(windows))]
-pub fn connect_with_signal(
-    _private_key_b64: &str,
-    _server: &ServerInfo,
-    _killswitch: bool,
-    _stop_flag: &std::sync::atomic::AtomicBool,
-) -> Result<(), String> {
-    Err("WireGuardNT is only available on Windows".to_string())
+    pub fn server(&self) -> &ServerInfo {
+        &self.server
+    }
 }

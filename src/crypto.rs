@@ -1,4 +1,4 @@
-//! Minimal zero-dependency crypto & encoding helpers: SHA-256, hex, base64, CSPRNG.
+//! Minimal zero-dependency crypto & encoding helpers: SHA-256, hex, Base64, OS CSPRNG.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -11,11 +11,11 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// Compute SHA-256 digest of `data` (FIPS 180-4).
+/// Compute SHA-256 digest (FIPS 180-4).
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
 
     let bit_len = (data.len() as u64) * 8;
@@ -100,11 +100,10 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex_encode(&sha256(data))
 }
 
-const B64_CHARS: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -238,21 +237,33 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
     }
 
     #[test]
-    fn test_base64_roundtrip() {
+    fn test_base64_roundtrip_and_key32() {
         assert_eq!(base64_encode(b"token:abc123"), "dG9rZW46YWJjMTIz");
         assert_eq!(base64_decode("dG9rZW46YWJjMTIz").unwrap(), b"token:abc123");
-        let raw = [42u8; 32];
+        let raw = [0x5au8; 32];
         let enc = base64_encode(&raw);
         assert_eq!(base64_decode_key32(&enc).unwrap(), raw);
+        assert!(base64_decode_key32("AAAA").is_err());
+        assert!(base64_decode("abc").is_err());
     }
 
     #[test]
     fn test_uuid_v4_format() {
         let u = random_uuid_v4().unwrap();
         assert_eq!(u.len(), 36);
+        assert_eq!(&u[8..9], "-");
+        assert_eq!(&u[13..14], "-");
         assert_eq!(&u[14..15], "4");
+        assert_eq!(&u[18..19], "-");
+        assert_eq!(&u[23..24], "-");
+        let variant = u.as_bytes()[19];
+        assert!(matches!(variant, b'8' | b'9' | b'a' | b'b'));
     }
 }

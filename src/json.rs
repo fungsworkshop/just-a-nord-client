@@ -1,4 +1,4 @@
-//! Minimal zero-dependency JSON parser (RFC 8259) to avoid serde code-size bloat.
+//! Minimal zero-dependency JSON parser (RFC 8259) to avoid serde bloat.
 
 use std::collections::HashMap;
 
@@ -214,7 +214,9 @@ impl<'a> Parser<'a> {
                     .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
                 out.push_str(seg);
                 self.pos += 1;
-                let esc = self.next().ok_or_else(|| "unexpected EOF in escape".to_string())?;
+                let esc = self
+                    .next()
+                    .ok_or_else(|| "unexpected EOF in escape".to_string())?;
                 match esc {
                     b'"' => out.push('"'),
                     b'\\' => out.push('\\'),
@@ -300,12 +302,18 @@ mod tests {
 
     #[test]
     fn test_parse_nested_nord_json() {
-        let raw = r#"{"id": 123, "station": "1.2.3.4", "ok": true, "msg": "a\/b\n", "arr": [{"k": "v"}]}"#;
+        let raw = r#"{"id": 123, "station": "1.2.3.4", "ok": true, "bad": false, "empty": null, "msg": "a\/b\n\u0041\uD83D\uDE00", "arr": [{"k": "v"}], "exp": 1.5e2}"#;
         let v = parse(raw).unwrap();
         assert_eq!(v.get_u64("id"), Some(123));
+        assert_eq!(v.get_u64("exp"), Some(150));
         assert_eq!(v.get_str("station"), Some("1.2.3.4"));
-        assert_eq!(v.get_str("msg"), Some("a/b\n"));
+        assert_eq!(v.get("ok"), Some(&Value::Bool(true)));
+        assert_eq!(v.get("bad"), Some(&Value::Bool(false)));
+        assert_eq!(v.get("empty"), Some(&Value::Null));
+        assert_eq!(v.get_str("msg"), Some("a/b\nA😀"));
         let arr = v.get_array("arr").unwrap();
         assert_eq!(arr[0].get_str("k"), Some("v"));
+        assert!(parse("{unterminated").is_err());
+        assert!(parse("{} trailing").is_err());
     }
 }

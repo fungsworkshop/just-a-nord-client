@@ -3,6 +3,7 @@
 use crate::crypto::{base64_encode, random_uuid_v4, sha256_hex};
 use crate::json::{self, Value};
 
+#[cfg(any(windows, test))]
 pub const API_HOST: &str = "api.nordvpn.com";
 
 pub trait HttpClient {
@@ -24,7 +25,6 @@ pub struct OAuthSession {
 
 #[derive(Debug, Clone)]
 pub struct ServerInfo {
-    pub id: u64,
     pub hostname: String,
     pub station: String,
     pub load: u64,
@@ -34,10 +34,9 @@ pub struct ServerInfo {
 #[derive(Debug, Clone)]
 pub struct DedicatedIpEntry {
     pub server_id: u64,
-    pub ip: Option<String>,
-    pub service_name: String,
 }
 
+#[cfg(any(windows, test))]
 pub fn basic_auth_header(token: &str) -> String {
     let raw = format!("token:{token}");
     format!("Basic {}", base64_encode(raw.as_bytes()))
@@ -50,7 +49,7 @@ pub fn oauth_start(http: &dyn HttpClient) -> Result<OAuthSession, String> {
 
     let (status, resp) = http.request("POST", "/v1/users/oauth/login", None, Some(&body))?;
     if !(200..300).contains(&status) {
-        return Err(format!("OAuth login init failed (HTTP {status}): {resp}"));
+        return Err(format!("OAuth login init failed (HTTP {status})"));
     }
 
     let v = json::parse(&resp)?;
@@ -70,7 +69,7 @@ pub fn oauth_start(http: &dyn HttpClient) -> Result<OAuthSession, String> {
     })
 }
 
-/// Accepts either a raw `exchange_token` or a full callback URL containing `exchange_token=...`.
+/// Accepts either a raw `exchange_token` or a full `nordvpn://` callback URL containing it.
 pub fn extract_exchange_token(input: &str) -> Result<String, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -101,7 +100,7 @@ pub fn oauth_exchange(
     );
     let (status, resp) = http.request("GET", &path, None, None)?;
     if !(200..300).contains(&status) {
-        return Err(format!("OAuth token exchange failed (HTTP {status}): {resp}"));
+        return Err(format!("OAuth token exchange failed (HTTP {status})"));
     }
 
     let v = json::parse(&resp)?;
@@ -113,7 +112,7 @@ pub fn oauth_exchange(
 pub fn fetch_nordlynx_private_key(http: &dyn HttpClient, token: &str) -> Result<String, String> {
     let (status, resp) = http.request("GET", "/v1/users/services/credentials", Some(token), None)?;
     if !(200..300).contains(&status) {
-        return Err(format!("Failed to fetch credentials (HTTP {status}): {resp}"));
+        return Err(format!("Failed to fetch credentials (HTTP {status})"));
     }
 
     let v = json::parse(&resp)?;
@@ -172,7 +171,7 @@ pub fn fetch_dedicated_ip_services(
 ) -> Result<Vec<DedicatedIpEntry>, String> {
     let (status, resp) = http.request("GET", "/v1/users/services", Some(token), None)?;
     if !(200..300).contains(&status) {
-        return Err(format!("Failed to fetch user services (HTTP {status}): {resp}"));
+        return Err(format!("Failed to fetch user services (HTTP {status})"));
     }
 
     let v = json::parse(&resp)?;
@@ -189,8 +188,7 @@ pub fn parse_dedicated_ip_services(v: &Value) -> Result<Vec<DedicatedIpEntry>, S
         let svc_name = svc
             .get("service")
             .and_then(|s| s.get_str("name"))
-            .unwrap_or("Dedicated IP")
-            .to_string();
+            .unwrap_or("");
         let svc_ident = svc
             .get("service")
             .and_then(|s| s.get_str("identifier"))
@@ -210,15 +208,7 @@ pub fn parse_dedicated_ip_services(v: &Value) -> Result<Vec<DedicatedIpEntry>, S
         }
         for srv in servers {
             if let Some(id) = srv.get_u64("id") {
-                let ip = srv
-                    .get_str("ip")
-                    .or_else(|| details.get_str("ip"))
-                    .map(str::to_string);
-                out.push(DedicatedIpEntry {
-                    server_id: id,
-                    ip,
-                    service_name: svc_name.clone(),
-                });
+                out.push(DedicatedIpEntry { server_id: id });
             }
         }
     }
@@ -240,7 +230,6 @@ pub fn parse_first_server(resp: &str) -> Result<ServerInfo, String> {
     let arr = v.as_array().ok_or("servers response is not a JSON array")?;
     let first = arr.first().ok_or("no matching WireGuard server returned")?;
 
-    let id = first.get_u64("id").unwrap_or(0);
     let hostname = first
         .get_str("hostname")
         .ok_or("missing server hostname")?
@@ -255,7 +244,6 @@ pub fn parse_first_server(resp: &str) -> Result<ServerInfo, String> {
         .ok_or("missing wireguard_udp public_key in server metadata")?;
 
     Ok(ServerInfo {
-        id,
         hostname,
         station,
         load,
@@ -282,45 +270,115 @@ fn extract_wg_public_key(server: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
+    struct MockHttp;
+
+    impl HttpClient for MockHttp {
+        fn request(
+            &self,
+            method: &str,
+            path: &str,
+            auth_basic_token: Option<&str>,
+            json_body: Option<&str>,
+        ) -> Result<(u16, String), String> {
+            match (method, path) {
+                ("POST", "/v1/users/oauth/login") => {
+                    assert!(json_body.unwrap().contains("challenge"));
+                    Ok((
+                        200,
+                        r#"{"attempt":"att-1","redirect_uri":"https://nordaccount.com/login"}"#
+                            .to_string(),
+                    ))
+                }
+                ("GET", p) if p.starts_with("/v1/users/oauth/token?") => {
+                    assert!(p.contains("attempt=att-1"));
+                    assert!(p.contains("exchange_token=tok123"));
+                    Ok((200, r#"{"token":"api-tok-xyz"}"#.to_string()))
+                }
+                ("GET", "/v1/users/services/credentials") => {
+                    assert_eq!(auth_basic_token, Some("api-tok-xyz"));
+                    Ok((200, r#"{"nordlynx_private_key":"PRIVKEY=="}"#.to_string()))
+                }
+                ("GET", "/v1/servers/countries") => Ok((
+                    200,
+                    r#"[{"id":108,"code":"JP","name":"Japan"}]"#.to_string(),
+                )),
+                ("GET", p)
+                    if p == "/v1/servers/recommendations?filters[servers_technologies][identifier]=wireguard_udp&limit=1"
+                        || p == "/v1/servers/recommendations?filters[servers_technologies][identifier]=wireguard_udp&limit=1&filters[country_id]=108" =>
+                {
+                    Ok((
+                        200,
+                        r#"[{"hostname":"jp728.nordvpn.com","station":"138.199.21.162","load":13,"technologies":[{"identifier":"wireguard_udp","metadata":[{"name":"public_key","value":"PUBKEY=="}]}]}]"#
+                            .to_string(),
+                    ))
+                }
+                ("GET", "/v1/users/services") => {
+                    assert_eq!(auth_basic_token, Some("api-tok-xyz"));
+                    Ok((
+                        200,
+                        r#"[
+                            {"service":{"name":"NordVPN","identifier":"vpn"},"details":{}},
+                            {"service":{"name":"Dedicated IP","identifier":"dedicated_ip"},"details":{"servers":[{"id":1002499}]}}
+                        ]"#
+                        .to_string(),
+                    ))
+                }
+                ("GET", "/v1/servers?filters[servers.id]=1002499") => Ok((
+                    200,
+                    r#"[{"hostname":"jp728.nordvpn.com","station":"138.199.21.162","load":13,"technologies":[{"identifier":"wireguard_udp","metadata":[{"name":"public_key","value":"DIPPUB=="}]}]}]"#
+                        .to_string(),
+                )),
+                _ => Err(format!("unexpected mock request: {method} {path}")),
+            }
+        }
+    }
+
     #[test]
-    fn test_extract_exchange_token() {
+    fn test_full_api_flows_with_mock() {
+        assert_eq!(API_HOST, "api.nordvpn.com");
+        assert_eq!(basic_auth_header("abc123"), "Basic dG9rZW46YWJjMTIz");
+
+        let http = MockHttp;
+        let session = oauth_start(&http).unwrap();
+        assert_eq!(session.attempt, "att-1");
+        assert_eq!(session.redirect_uri, "https://nordaccount.com/login");
+
+        let tok = oauth_exchange(
+            &http,
+            &session,
+            "nordvpn://login?action=login&exchange_token=tok123&status=done",
+        )
+        .unwrap();
+        assert_eq!(tok, "api-tok-xyz");
+
+        let priv_key = fetch_nordlynx_private_key(&http, &tok).unwrap();
+        assert_eq!(priv_key, "PRIVKEY==");
+
+        let auto_srv = fetch_recommended_server(&http, None).unwrap();
+        assert_eq!(auto_srv.hostname, "jp728.nordvpn.com");
+        assert_eq!(auto_srv.public_key, "PUBKEY==");
+
+        let jp_srv = fetch_recommended_server(&http, Some("jp")).unwrap();
+        assert_eq!(jp_srv.station, "138.199.21.162");
+        assert_eq!(jp_srv.load, 13);
+
+        let dips = fetch_dedicated_ip_services(&http, &tok).unwrap();
+        assert_eq!(dips.len(), 1);
+        assert_eq!(dips[0].server_id, 1002499);
+
+        let dip_srv = fetch_server_by_id(&http, dips[0].server_id).unwrap();
+        assert_eq!(dip_srv.public_key, "DIPPUB==");
+    }
+
+    #[test]
+    fn test_extract_exchange_token_variants() {
         assert_eq!(
             extract_exchange_token("nordvpn://login?action=login&exchange_token=abc123&status=done")
                 .unwrap(),
             "abc123"
         );
         assert_eq!(extract_exchange_token("  xyz789  ").unwrap(), "xyz789");
-    }
-
-    #[test]
-    fn test_parse_dedicated_ip_services() {
-        let raw = r#"[
-            {"service": {"name": "NordVPN", "identifier": "vpn"}, "details": {}},
-            {"service": {"name": "Dedicated IP", "identifier": "dedicated_ip"},
-             "details": {"servers": [{"id": 987654, "ip": "198.51.100.10"}]}}
-        ]"#;
-        let v = json::parse(raw).unwrap();
-        let dips = parse_dedicated_ip_services(&v).unwrap();
-        assert_eq!(dips.len(), 1);
-        assert_eq!(dips[0].server_id, 987654);
-        assert_eq!(dips[0].ip.as_deref(), Some("198.51.100.10"));
-    }
-
-    #[test]
-    fn test_parse_first_server() {
-        let raw = r#"[{
-            "id": 987654,
-            "hostname": "tw123.nordvpn.com",
-            "station": "203.0.113.5",
-            "load": 14,
-            "technologies": [{
-                "identifier": "wireguard_udp",
-                "metadata": [{"name": "public_key", "value": "AAAA"}]
-            }]
-        }]"#;
-        let s = parse_first_server(raw).unwrap();
-        assert_eq!(s.id, 987654);
-        assert_eq!(s.station, "203.0.113.5");
-        assert_eq!(s.public_key, "AAAA");
+        assert!(extract_exchange_token("   ").is_err());
+        assert!(extract_exchange_token("nordvpn://login?exchange_token=&status=done").is_err());
     }
 }
