@@ -193,6 +193,8 @@ fn refresh_stats(st: &mut AppState) {
                     if let Some(log) = crate::wg::last_driver_log() {
                         let short: String = log.chars().take(90).collect();
                         text.push_str(&format!("  |  {short}"));
+                    } else if let Some(path) = crate::wg::driver_log_path() {
+                        text.push_str(&format!("  |  log: {}", path.display()));
                     }
                 }
                 st.stats_text = text;
@@ -1018,6 +1020,12 @@ unsafe fn create_ui_font() -> (HGDIOBJ, HGDIOBJ) {
 }
 
 pub fn run() -> Result<(), String> {
+    crate::wg::log_app_note(&format!(
+        "app started, nordlite {}, exe={:?}, LOCALAPPDATA={:?}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::current_exe().ok(),
+        std::env::var("LOCALAPPDATA").ok()
+    ));
     let saved = settings::load(PROFILES.len() as u32);
     let signed_in = cred_store::has_credentials();
     let cls_w = wide(MAIN_WND_CLASS);

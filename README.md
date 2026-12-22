@@ -33,7 +33,7 @@
 
 ## Notes
 
-- **Diagnosing a stalled handshake**: the WireGuardNT driver log is captured and appended to `%LOCALAPPDATA%\nordlite\driver.log` (capped at 256 KB), and the newest driver line is shown in the stats strip while the handshake is still `Pending`.
+- **Diagnosing a stalled handshake**: the WireGuardNT driver log is captured and written to both `%LOCALAPPDATA%\nordlite\driver.log` and `nordlite-driver.log` next to the exe (each capped at 256 KB; written from the first app note at startup), and the newest line is shown in the stats strip while the handshake is still `Pending`.
 - Route conflicts are replaced instead of ignored: if a stale route for the server `/32` or the split defaults already exists, the app deletes and re-creates it and errors out if the prefix is owned by another adapter.
 
 - **Dedicated IP**: Over NordLynx/WireGuard, NordVPN allows **1 simultaneous connection** per Dedicated IP.

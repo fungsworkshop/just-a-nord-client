@@ -144,35 +144,56 @@ fn driver_log_line(tag: &str, text: &str) {
     append_driver_log_file(&line);
 }
 
-/// Path of the diagnostic log file, for showing in errors/UI.
+/// Every place the diagnostic log is written to. The elevated process may run under a
+/// different profile than the one the user browses, so also write next to the exe.
+fn driver_log_targets() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(base) = std::env::var("LOCALAPPDATA") {
+        out.push(
+            std::path::Path::new(&base)
+                .join("nordlite")
+                .join("driver.log"),
+        );
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join("nordlite-driver.log"));
+        }
+    }
+    out
+}
+
+/// Path that was actually written to last (for showing in errors/UI).
 pub fn driver_log_path() -> Option<std::path::PathBuf> {
-    std::env::var("LOCALAPPDATA")
-        .ok()
-        .map(|base| std::path::Path::new(&base).join("nordlite").join("driver.log"))
+    driver_log_targets().into_iter().next()
 }
 
 fn append_driver_log_file(line: &str) {
-    let Ok(base) = std::env::var("LOCALAPPDATA") else {
-        return;
-    };
-    let dir = std::path::Path::new(&base).join("nordlite");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let path = dir.join("driver.log");
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > DRIVER_LOG_FILE_MAX_BYTES {
-            let _ = std::fs::write(&path, b"");
+    for path in driver_log_targets() {
+        if let Some(dir) = path.parent() {
+            if std::fs::create_dir_all(dir).is_err() {
+                continue;
+            }
+        }
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() > DRIVER_LOG_FILE_MAX_BYTES {
+                let _ = std::fs::write(&path, b"");
+            }
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "{line}");
         }
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        use std::io::Write;
-        let _ = writeln!(file, "{line}");
-    }
+}
+
+/// Record an app-side note in the same log the driver writes to.
+pub fn log_app_note(text: &str) {
+    driver_log_line("app", text);
 }
 
 /// Most recent WireGuardNT driver message, for surfacing a stalled handshake.
