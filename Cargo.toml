@@ -1,0 +1,30 @@
+[package]
+name = "nordlite"
+version = "0.1.0"
+edition = "2021"
+description = "Just a NordVPN Client — ultralightweight Windows NordVPN client in Rust"
+license = "MIT"
+
+[[bin]]
+name = "nordlite"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Credentials",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Console",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
