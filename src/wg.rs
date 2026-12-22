@@ -172,21 +172,48 @@ mod win {
         Ok(())
     }
 
-    fn run_route(args: &[&str]) {
-        let _ = Command::new("route").args(args).output();
+    fn run_route(args: &[&str]) -> Result<(), String> {
+        let out = Command::new("route")
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run route: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Err(format!("route {:?} failed: {} {}", args, stdout.trim(), stderr.trim()));
+        }
+        Ok(())
     }
 
-    fn get_original_gateway(dest: Ipv4Addr) -> Option<Ipv4Addr> {
+    fn get_original_route(dest: Ipv4Addr) -> Option<(Ipv4Addr, u32)> {
         let dest_u32 = u32::from_ne_bytes(dest.octets());
         let mut row: MIB_IPFORWARDROW = unsafe { core::mem::zeroed() };
         let res = unsafe { GetBestRoute(dest_u32, 0, &mut row) };
         if res == 0 {
             let gw = Ipv4Addr::from(row.dwForwardNextHop.to_ne_bytes());
             if gw != Ipv4Addr::UNSPECIFIED {
-                return Some(gw);
+                return Some((gw, row.dwForwardIfIndex));
             }
         }
         None
+    }
+
+    fn read_peer_stats(dll: &WgDll, adapter: AdapterHandle) -> Option<(u64, u64, u64)> {
+        let mut buf = vec![0u8; 4096];
+        let mut size = buf.len() as u32;
+        let ok = unsafe {
+            (dll.get_config)(
+                adapter,
+                buf.as_mut_ptr() as *mut WireGuardInterface,
+                &mut size,
+            )
+        };
+        if ok != 0 && size as usize >= core::mem::size_of::<SinglePeerConfig>() {
+            let cfg = unsafe { &*(buf.as_ptr() as *const SinglePeerConfig) };
+            Some((cfg.peer.tx_bytes, cfg.peer.rx_bytes, cfg.peer.last_handshake))
+        } else {
+            None
+        }
     }
 
     pub fn connect_and_wait(private_key_b64: &str, server: &ServerInfo) -> Result<(), String> {
@@ -201,7 +228,7 @@ mod win {
         let name_w = wide(ADAPTER_NAME);
         let tunnel_w = wide("WireGuard");
 
-        let orig_gw = get_original_gateway(server_ip);
+        let orig_route = get_original_route(server_ip);
 
         let adapter = unsafe { (dll.create_adapter)(name_w.as_ptr(), tunnel_w.as_ptr(), null()) };
         if adapter.is_null() {
@@ -276,6 +303,7 @@ mod win {
 
         // Assign tunnel address & NordVPN DNS.
         let addr_arg = format!("name={ADAPTER_NAME}");
+        let iface_arg = format!("interface={ADAPTER_NAME}");
         run_netsh(&[
             "interface",
             "ipv4",
@@ -286,7 +314,7 @@ mod win {
             CLIENT_IPV4,
             "255.255.255.255",
         ])?;
-        let _ = run_netsh(&[
+        if let Err(e) = run_netsh(&[
             "interface",
             "ipv4",
             "set",
@@ -296,8 +324,10 @@ mod win {
             NORD_DNS_1,
             "primary",
             "validate=no",
-        ]);
-        let _ = run_netsh(&[
+        ]) {
+            eprintln!("Warning: DNS 1 setup failed: {e}");
+        }
+        if let Err(e) = run_netsh(&[
             "interface",
             "ipv4",
             "add",
@@ -306,16 +336,92 @@ mod win {
             NORD_DNS_2,
             "index=2",
             "validate=no",
-        ]);
-
-        // Bypass VPN server endpoint via original gateway, then route all IPv4 via tunnel.
-        let server_str = server_ip.to_string();
-        if let Some(gw) = orig_gw {
-            let gw_str = gw.to_string();
-            run_route(&["add", &server_str, "mask", "255.255.255.255", &gw_str]);
+        ]) {
+            eprintln!("Warning: DNS 2 setup failed: {e}");
         }
-        run_route(&["add", "0.0.0.0", "mask", "128.0.0.0", CLIENT_IPV4]);
-        run_route(&["add", "128.0.0.0", "mask", "128.0.0.0", CLIENT_IPV4]);
+
+        // Bypass VPN server endpoint via original physical gateway + interface.
+        let server_str = server_ip.to_string();
+        if let Some((gw, if_idx)) = orig_route {
+            let gw_str = gw.to_string();
+            let if_str = if_idx.to_string();
+            if let Err(e) = run_route(&[
+                "add",
+                &server_str,
+                "mask",
+                "255.255.255.255",
+                &gw_str,
+                "IF",
+                &if_str,
+            ]) {
+                eprintln!("Warning: endpoint bypass route failed: {e}");
+            }
+        } else {
+            eprintln!("Warning: could not determine original gateway for {server_str}");
+        }
+
+        // Split default route bound explicitly to the nordlite point-to-point interface.
+        let r1 = run_netsh(&[
+            "interface",
+            "ipv4",
+            "add",
+            "route",
+            "0.0.0.0/1",
+            &iface_arg,
+            "nexthop=0.0.0.0",
+            "metric=1",
+            "store=active",
+        ]);
+        let r2 = run_netsh(&[
+            "interface",
+            "ipv4",
+            "add",
+            "route",
+            "128.0.0.0/1",
+            &iface_arg,
+            "nexthop=0.0.0.0",
+            "metric=1",
+            "store=active",
+        ]);
+        if let Err(e) = r1.and(r2) {
+            let _ = run_netsh(&["interface", "ipv4", "delete", "route", "0.0.0.0/1", &iface_arg, "store=active"]);
+            let _ = run_netsh(&["interface", "ipv4", "delete", "route", "128.0.0.0/1", &iface_arg, "store=active"]);
+            if orig_route.is_some() {
+                let _ = run_route(&["delete", &server_str]);
+            }
+            unsafe {
+                (dll.set_adapter_state)(adapter, WIREGUARD_ADAPTER_STATE_DOWN);
+                (dll.close_adapter)(adapter);
+            }
+            return Err(format!("Failed to install VPN routes: {e}"));
+        }
+
+        // Set interface metric low so Windows prefers VPN DNS & routes.
+        let _ = run_netsh(&["interface", "ipv4", "set", "interface", &iface_arg, "metric=1"]);
+
+        println!(
+            "Routes active via '{ADAPTER_NAME}' (server {}:{}). Checking handshake...",
+            server.station, WIREGUARD_PORT
+        );
+
+        let mut established = false;
+        for _ in 0..20 {
+            if let Some((tx, rx, hs)) = read_peer_stats(&dll, adapter) {
+                if hs > 0 {
+                    println!("Handshake established! (tx={tx} B, rx={rx} B)");
+                    established = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        if !established {
+            if let Some((tx, rx, _)) = read_peer_stats(&dll, adapter) {
+                eprintln!(
+                    "Warning: handshake still pending after 5s (tx={tx} B, rx={rx} B). Check firewall/UDP {WIREGUARD_PORT} or if another device is using this Dedicated IP."
+                );
+            }
+        }
 
         println!(
             "Connected to {} ({}:{}). Press Ctrl+C to disconnect.",
@@ -332,10 +438,10 @@ mod win {
         }
 
         println!("\nDisconnecting...");
-        run_route(&["delete", "0.0.0.0", "mask", "128.0.0.0", CLIENT_IPV4]);
-        run_route(&["delete", "128.0.0.0", "mask", "128.0.0.0", CLIENT_IPV4]);
-        if orig_gw.is_some() {
-            run_route(&["delete", &server_str]);
+        let _ = run_netsh(&["interface", "ipv4", "delete", "route", "0.0.0.0/1", &iface_arg, "store=active"]);
+        let _ = run_netsh(&["interface", "ipv4", "delete", "route", "128.0.0.0/1", &iface_arg, "store=active"]);
+        if orig_route.is_some() {
+            let _ = run_route(&["delete", &server_str]);
         }
 
         unsafe {
@@ -354,8 +460,9 @@ mod win {
             println!("No active '{ADAPTER_NAME}' adapter found.");
             return Ok(());
         }
-        run_route(&["delete", "0.0.0.0", "mask", "128.0.0.0", CLIENT_IPV4]);
-        run_route(&["delete", "128.0.0.0", "mask", "128.0.0.0", CLIENT_IPV4]);
+        let iface_arg = format!("interface={ADAPTER_NAME}");
+        let _ = run_netsh(&["interface", "ipv4", "delete", "route", "0.0.0.0/1", &iface_arg, "store=active"]);
+        let _ = run_netsh(&["interface", "ipv4", "delete", "route", "128.0.0.0/1", &iface_arg, "store=active"]);
         unsafe {
             (dll.set_adapter_state)(adapter, WIREGUARD_ADAPTER_STATE_DOWN);
             (dll.close_adapter)(adapter);
