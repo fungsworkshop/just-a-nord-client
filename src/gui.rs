@@ -109,6 +109,10 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 // NordVPN brand blue color palette
 const CLR_BRAND: u32 = rgb(0x46, 0x87, 0xFF);
 const CLR_BRAND_PRESSED: u32 = rgb(0x2F, 0x6F, 0xEB);
+const CLR_DANGER: u32 = rgb(0xDC, 0x26, 0x26);
+const CLR_DANGER_PRESSED: u32 = rgb(0xB9, 0x1C, 0x1C);
+const CLR_CANCEL: u32 = rgb(0x47, 0x55, 0x69);
+const CLR_CANCEL_PRESSED: u32 = rgb(0x33, 0x41, 0x55);
 const CLR_WHITE: u32 = rgb(255, 255, 255);
 const CLR_BG: u32 = rgb(245, 246, 249);
 const CLR_CARD: u32 = rgb(255, 255, 255);
@@ -167,6 +171,7 @@ struct AppIcons {
 struct AppLayout {
     dpi: u32,
     card_rect: RECT,
+    settings_card_rect: RECT,
     card_div_y: i32,
     footer_div_y: i32,
     dot_rect: RECT,
@@ -197,7 +202,6 @@ struct AppState {
     brush_card: HBRUSH,
     footer_pad: i32,
     footer_row_y: i32,
-    footer_btn_w: i32,
     footer_gap: i32,
     footer_btn_h: i32,
     hwnd: HWND,
@@ -211,6 +215,7 @@ struct AppState {
     hwnd_ip_refresh: HWND,
     hwnd_stats: HWND,
     hwnd_account: HWND,
+    hwnd_loc_lbl: HWND,
     hwnd_profile: HWND,
     hwnd_ks: HWND,
     hwnd_min: HWND,
@@ -378,37 +383,44 @@ fn refresh_ui(st: &AppState) {
     );
 
     unsafe {
-        // Hide sign-in actions once signed in; show only Sign out.
+        // Balanced footer bar:
+        // - Signed in: "Account: Signed in" on the left + right-aligned "Sign out" button.
+        // - Signed out: two equal 50/50 full-width buttons ("OAuth Login" | "Access Token").
+        let inner_w = st.layout.card_rect.right - st.layout.card_rect.left;
         if st.signed_in {
             ShowWindow(st.hwnd_oauth, SW_HIDE);
             ShowWindow(st.hwnd_token, SW_HIDE);
+            ShowWindow(st.hwnd_account, SW_SHOW);
+            let out_w = scale(96, st.layout.dpi);
             SetWindowPos(
                 st.hwnd_logout,
                 null_mut(),
-                st.footer_pad,
+                st.footer_pad + inner_w - out_w,
                 st.footer_row_y,
-                scale(130, st.layout.dpi),
+                out_w,
                 st.footer_btn_h,
                 SWP_NOZORDER,
             );
             ShowWindow(st.hwnd_logout, SW_SHOW);
         } else {
             ShowWindow(st.hwnd_logout, SW_HIDE);
+            ShowWindow(st.hwnd_account, SW_HIDE);
+            let half_w = (inner_w - st.footer_gap) / 2;
             SetWindowPos(
                 st.hwnd_oauth,
                 null_mut(),
                 st.footer_pad,
                 st.footer_row_y,
-                st.footer_btn_w,
+                half_w,
                 st.footer_btn_h,
                 SWP_NOZORDER,
             );
             SetWindowPos(
                 st.hwnd_token,
                 null_mut(),
-                st.footer_pad + st.footer_btn_w + st.footer_gap,
+                st.footer_pad + half_w + st.footer_gap,
                 st.footer_row_y,
-                st.footer_btn_w,
+                inner_w - half_w - st.footer_gap,
                 st.footer_btn_h,
                 SWP_NOZORDER,
             );
@@ -1007,6 +1019,12 @@ unsafe fn draw_connect_button(dis: &DRAWITEMSTRUCT, st: &AppState) {
 
     let (bg_color, fg_color, border_color) = if disabled {
         (CLR_BTN_DISABLED, CLR_TEXT_DISABLED, CLR_BTN_DISABLED)
+    } else if st.connecting {
+        let bg = if pressed { CLR_CANCEL_PRESSED } else { CLR_CANCEL };
+        (bg, CLR_WHITE, bg)
+    } else if st.tunnel.is_some() {
+        let bg = if pressed { CLR_DANGER_PRESSED } else { CLR_DANGER };
+        (bg, CLR_WHITE, bg)
     } else {
         let bg = if pressed { CLR_BRAND_PRESSED } else { CLR_BRAND };
         (bg, CLR_WHITE, bg)
@@ -1099,8 +1117,13 @@ unsafe fn paint_main_window(hwnd: HWND, st: &AppState) {
     MoveToEx(hdc, c.left + inset, st.layout.card_div_y, null_mut());
     LineTo(hdc, c.right - inset, st.layout.card_div_y);
 
-    // Subtle divider above account footer.
+    // Second rounded white card for Location + Options.
+    let sc = st.layout.settings_card_rect;
     SelectObject(hdc, border_pen);
+    SelectObject(hdc, st.brush_card);
+    RoundRect(hdc, sc.left, sc.top, sc.right, sc.bottom, radius, radius);
+
+    // Subtle divider above account footer.
     MoveToEx(hdc, c.left, st.layout.footer_div_y, null_mut());
     LineTo(hdc, c.right, st.layout.footer_div_y);
 
@@ -1149,12 +1172,17 @@ unsafe extern "system" fn wnd_proc(
             let ctrl = lparam as HWND;
             if let Some(st) = get_state(hwnd) {
                 let in_card = ctrl == st.hwnd_status_title
+                    || ctrl == st.hwnd_version
                     || ctrl == st.hwnd_status
                     || ctrl == st.hwnd_ip_lbl
                     || ctrl == st.hwnd_ip
                     || ctrl == st.hwnd_ip_city
                     || ctrl == st.hwnd_city_lbl
-                    || ctrl == st.hwnd_stats;
+                    || ctrl == st.hwnd_stats
+                    || ctrl == st.hwnd_loc_lbl
+                    || ctrl == st.hwnd_ks
+                    || ctrl == st.hwnd_min
+                    || ctrl == st.hwnd_auto;
                 SetBkMode(hdc, OPAQUE as i32);
                 if in_card {
                     SetBkColor(hdc, CLR_CARD);
@@ -1166,6 +1194,13 @@ unsafe extern "system" fn wnd_proc(
                         }
                     } else if ctrl == st.hwnd_ip {
                         CLR_BRAND_PRESSED
+                    } else if ctrl == st.hwnd_ip_city
+                        || ctrl == st.hwnd_loc_lbl
+                        || ctrl == st.hwnd_ks
+                        || ctrl == st.hwnd_min
+                        || ctrl == st.hwnd_auto
+                    {
+                        CLR_TEXT
                     } else {
                         CLR_MUTED
                     };
@@ -1173,7 +1208,7 @@ unsafe extern "system" fn wnd_proc(
                     return st.brush_card as LRESULT;
                 }
                 SetBkColor(hdc, CLR_BG);
-                let color = if ctrl == st.hwnd_version || ctrl == st.hwnd_account {
+                let color = if ctrl == st.hwnd_account {
                     CLR_MUTED
                 } else {
                     CLR_TEXT
@@ -1672,8 +1707,8 @@ pub fn run() -> Result<(), String> {
             style,
             200,
             200,
-            424,
-            424,
+            420,
+            426,
             null_mut(),
             null_mut(),
             hinst,
@@ -1700,8 +1735,8 @@ pub fn run() -> Result<(), String> {
 
         // Size & center window for actual monitor DPI.
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let cw = scale(424, dpi);
-        let ch = scale(424, dpi);
+        let cw = scale(420, dpi);
+        let ch = scale(426, dpi);
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -1719,9 +1754,9 @@ pub fn run() -> Result<(), String> {
         let pad = scale(16, dpi);
         let inner_w = cw - pad * 2;
 
-        // Card geometry.
+        // Card 1: Status card geometry.
         let card_y = scale(14, dpi);
-        let card_h = scale(144, dpi);
+        let card_h = scale(148, dpi);
         let card_rect = RECT {
             left: pad,
             top: card_y,
@@ -1731,7 +1766,7 @@ pub fn run() -> Result<(), String> {
         let cpad = scale(14, dpi);
         let cx = card_rect.left + cpad;
         let c_inner_w = inner_w - cpad * 2;
-        let card_div_y = card_y + scale(60, dpi);
+        let card_div_y = card_y + scale(61, dpi);
         let dot_d = scale(10, dpi);
         let dot_rect = RECT {
             left: cx,
@@ -1739,33 +1774,29 @@ pub fn run() -> Result<(), String> {
             right: cx + dot_d,
             bottom: card_y + scale(19, dpi) + dot_d,
         };
-        let footer_div_y = scale(346, dpi);
+
+        // Card 2: Settings card geometry.
+        let scard_y = scale(174, dpi);
+        let scard_h = scale(128, dpi);
+        let settings_card_rect = RECT {
+            left: pad,
+            top: scard_y,
+            right: pad + inner_w,
+            bottom: scard_y + scard_h,
+        };
+        let footer_div_y = scale(370, dpi);
 
         let layout = AppLayout {
             dpi,
-                    card_rect,
+            card_rect,
+            settings_card_rect,
             card_div_y,
             footer_div_y,
             dot_rect,
         };
 
-        // Version label lives once in the footer row (no duplicate brand header).
+        // Inside status card (single version label top-right).
         let ver_w = scale(56, dpi);
-        let hwnd_version = make_ctrl(
-            "STATIC",
-            &format!("v{ver}"),
-            0,
-            WS_CHILD | WS_VISIBLE | SS_RIGHT_FLAG | SS_NOPREFIX_FLAG,
-            pad + inner_w - ver_w,
-            scale(356, dpi),
-            ver_w,
-            scale(18, dpi),
-            hwnd,
-            ID_VERSION_LBL,
-            fonts.small,
-        );
-
-        // Inside status card.
         let title_x = dot_rect.right + scale(8, dpi);
         let hwnd_status_title = make_ctrl(
             "STATIC",
@@ -1774,11 +1805,24 @@ pub fn run() -> Result<(), String> {
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_ENDELLIPSIS_FLAG,
             title_x,
             card_y + scale(13, dpi),
-            card_rect.right - cpad - title_x,
+            card_rect.right - cpad - ver_w - title_x - scale(4, dpi),
             scale(23, dpi),
             hwnd,
             ID_STATUS_TITLE,
             fonts.title,
+        );
+        let hwnd_version = make_ctrl(
+            "STATIC",
+            &format!("v{ver}"),
+            0,
+            WS_CHILD | WS_VISIBLE | SS_RIGHT_FLAG | SS_NOPREFIX_FLAG,
+            card_rect.right - cpad - ver_w,
+            card_y + scale(16, dpi),
+            ver_w,
+            scale(18, dpi),
+            hwnd,
+            ID_VERSION_LBL,
+            fonts.small,
         );
         let hwnd_status = make_ctrl(
             "STATIC",
@@ -1794,9 +1838,9 @@ pub fn run() -> Result<(), String> {
             fonts.small,
         );
 
-        let ip_lbl_w = scale(62, dpi);
-        let ref_w = scale(58, dpi);
-        let ip_row_y = card_y + scale(66, dpi);
+        let ip_lbl_w = scale(92, dpi);
+        let ref_w = scale(60, dpi);
+        let ip_row_y = card_y + scale(69, dpi);
         let hwnd_ip_lbl = make_ctrl(
             "STATIC",
             "Public IP",
@@ -1830,7 +1874,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_CENTERIMAGE_FLAG,
             cx,
-            card_y + scale(92, dpi),
+            card_y + scale(96, dpi),
             city_lbl_w,
             scale(18, dpi),
             hwnd,
@@ -1843,7 +1887,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_ENDELLIPSIS_FLAG,
             cx + city_lbl_w + scale(2, dpi),
-            card_y + scale(92, dpi),
+            card_y + scale(96, dpi),
             c_inner_w - city_lbl_w - scale(2, dpi),
             scale(18, dpi),
             hwnd,
@@ -1869,7 +1913,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_ENDELLIPSIS_FLAG,
             cx,
-            card_y + scale(116, dpi),
+            card_y + scale(119, dpi),
             c_inner_w,
             scale(18, dpi),
             hwnd,
@@ -1877,15 +1921,15 @@ pub fn run() -> Result<(), String> {
             fonts.small,
         );
 
-        // Location & options.
-        let loc_y = scale(176, dpi);
+        // Card 2: Location & options.
+        let loc_y = scard_y + scale(14, dpi);
         let loc_lbl_w = scale(64, dpi);
-        let _loc_lbl = make_ctrl(
+        let hwnd_loc_lbl = make_ctrl(
             "STATIC",
             "Location",
             0,
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_CENTERIMAGE_FLAG,
-            pad,
+            cx,
             loc_y,
             loc_lbl_w,
             scale(24, dpi),
@@ -1898,9 +1942,9 @@ pub fn run() -> Result<(), String> {
             "",
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | (CBS_DROPDOWNLIST as u32),
-            pad + loc_lbl_w + scale(6, dpi),
+            cx + loc_lbl_w + scale(6, dpi),
             loc_y,
-            inner_w - loc_lbl_w - scale(6, dpi),
+            c_inner_w - loc_lbl_w - scale(6, dpi),
             scale(220, dpi),
             hwnd,
             ID_PROFILE_CB,
@@ -1917,9 +1961,9 @@ pub fn run() -> Result<(), String> {
             "Kill Switch + IPv6 Leak Block (WFP)",
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
-            pad,
-            scale(212, dpi),
-            inner_w,
+            cx,
+            scard_y + scale(48, dpi),
+            c_inner_w,
             scale(22, dpi),
             hwnd,
             ID_KS_CHK,
@@ -1930,9 +1974,9 @@ pub fn run() -> Result<(), String> {
             "Minimize / close to system tray",
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
-            pad,
-            scale(236, dpi),
-            inner_w,
+            cx,
+            scard_y + scale(72, dpi),
+            c_inner_w,
             scale(22, dpi),
             hwnd,
             ID_MIN_CHK,
@@ -1943,9 +1987,9 @@ pub fn run() -> Result<(), String> {
             "Auto-connect on launch",
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
-            pad,
-            scale(260, dpi),
-            inner_w,
+            cx,
+            scard_y + scale(96, dpi),
+            c_inner_w,
             scale(22, dpi),
             hwnd,
             ID_AUTO_CHK,
@@ -1958,31 +2002,31 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_OWNERDRAW as u32),
             pad,
-            scale(294, dpi),
+            scale(316, dpi),
             inner_w,
-            scale(38, dpi),
+            scale(40, dpi),
             hwnd,
             ID_BTN_CONNECT,
             fonts.btn,
         );
 
-        // Footer account row.
+        // Balanced footer bar.
+        let gap = scale(8, dpi);
+        let row_y = scale(382, dpi);
+        let btn_w = (inner_w - gap) / 2;
         let hwnd_account = make_ctrl(
             "STATIC",
-            "Account",
+            "Account: Signed in",
             0,
-            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_CENTERIMAGE_FLAG,
             pad,
-            scale(356, dpi),
-            inner_w,
-            scale(18, dpi),
+            row_y,
+            inner_w - scale(108, dpi),
+            scale(28, dpi),
             hwnd,
             ID_ACCOUNT_LBL,
             fonts.small,
         );
-        let gap = scale(8, dpi);
-        let btn_w = (inner_w - gap * 2) / 3;
-        let row_y = scale(380, dpi);
         let hwnd_oauth = make_ctrl(
             "BUTTON",
             "OAuth Login",
@@ -2058,7 +2102,6 @@ pub fn run() -> Result<(), String> {
             brush_card,
             footer_pad: pad,
             footer_row_y: row_y,
-            footer_btn_w: btn_w,
             footer_gap: gap,
             footer_btn_h: scale(28, dpi),
             hwnd,
@@ -2072,6 +2115,7 @@ pub fn run() -> Result<(), String> {
             hwnd_ip_refresh,
             hwnd_stats,
             hwnd_account,
+            hwnd_loc_lbl,
             hwnd_profile,
             hwnd_ks,
             hwnd_min,
