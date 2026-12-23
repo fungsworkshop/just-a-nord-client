@@ -17,7 +17,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
-    CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, GetBestRoute, GetIpInterfaceEntry,
+    CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, GetBestRoute, GetIfEntry2,
+    GetIpInterfaceEntry, MIB_IF_ROW2,
     InitializeIpForwardEntry, InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry,
     SetInterfaceDnsSettings, SetIpInterfaceEntry, DNS_INTERFACE_SETTINGS,
     DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, MIB_IPFORWARDROW, MIB_IPFORWARD_ROW2,
@@ -253,6 +254,7 @@ pub struct TunnelStats {
     pub tx_bytes: u64,
     pub rx_bytes: u64,
     pub handshake_ok: bool,
+    pub allowed_ips_count: u32,
 }
 
 pub struct ActiveTunnel {
@@ -361,6 +363,25 @@ fn add_route_v4(
     Err(format!(
         "CreateIpForwardEntry2({prefix}/{prefix_len}) failed (error {status})"
     ))
+}
+
+/// NDIS interface counters for the tunnel adapter (reveals whether packets handed to the
+/// driver are dropped there: OutErrors/OutDiscards climb, OutOctets stays flat).
+fn log_ndis_stats(tag: &str, luid: NET_LUID_LH) {
+    let mut row: MIB_IF_ROW2 = unsafe { zeroed() };
+    row.InterfaceLuid = luid;
+    if unsafe { GetIfEntry2(&mut row) } == 0 {
+        driver_log_line(
+            "app",
+            &format!(
+                "{tag}: oper={} media={} out_octets={} out_ucast={} out_discards={} out_errors={} in_octets={} in_ucast={}",
+                row.OperStatus, row.MediaConnectState, row.OutOctets, row.OutUcastPkts,
+                row.OutDiscards, row.OutErrors, row.InOctets, row.InUcastPkts
+            ),
+        );
+    } else {
+        driver_log_line("app", &format!("{tag}: GetIfEntry2 failed ({})", unsafe { GetLastError() }));
+    }
 }
 
 /// WireGuardNT only initiates a handshake when there is outbound traffic for the peer.
@@ -617,11 +638,31 @@ impl ActiveTunnel {
             Ok(st) => driver_log_line(
                 "app",
                 &format!(
-                    "handshake wait done: ok={} tx={} rx={}",
-                    st.handshake_ok, st.tx_bytes, st.rx_bytes
+                    "handshake wait done: ok={} tx={} rx={} allowed_ips={}",
+                    st.handshake_ok, st.tx_bytes, st.rx_bytes, st.allowed_ips_count
                 ),
             ),
             Err(code) => driver_log_line("app", &format!("stats unavailable after wait: error {code}")),
+        }
+
+        // Data-plane probe: one raw UDP datagram into the tunnel, then compare the NDIS
+        // counters of the tunnel adapter and the peer byte counters.
+        log_ndis_stats("ndis before probe", luid);
+        match std::net::UdpSocket::bind("0.0.0.0:0") {
+            Ok(sock) => match sock.send_to(&[0u8; 8], ("1.1.1.1", 53)) {
+                Ok(n) => driver_log_line("app", &format!("probe udp 1.1.1.1:53 -> send_to ok, {n} bytes")),
+                Err(e) => driver_log_line("app", &format!("probe udp 1.1.1.1:53 -> send_to FAILED: {e}")),
+            },
+            Err(e) => driver_log_line("app", &format!("probe socket bind failed: {e}")),
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        log_ndis_stats("ndis after probe", luid);
+        match tunnel.stats() {
+            Ok(st) => driver_log_line(
+                "app",
+                &format!("peer after probe: tx={} rx={}", st.tx_bytes, st.rx_bytes),
+            ),
+            Err(code) => driver_log_line("app", &format!("peer after probe: stats err {code}")),
         }
 
         // Read back the tunnel interface state: a 'General failure' ping usually means the
@@ -687,6 +728,7 @@ impl ActiveTunnel {
                 tx_bytes: peer.tx_bytes,
                 rx_bytes: peer.rx_bytes,
                 handshake_ok: peer.last_handshake > 0,
+                allowed_ips_count: peer.allowed_ips_count,
             });
         }
         Err(ERROR_MORE_DATA)
