@@ -91,6 +91,7 @@ const ID_VERSION_LBL: usize = 21;
 const ID_IP_LBL: usize = 22;
 const ID_IP_VAL: usize = 23;
 const ID_BTN_IP_REFRESH: usize = 24;
+const ID_IP_CITY: usize = 25;
 
 const IDM_OPEN: usize = 200;
 const IDM_STATUS: usize = 201;
@@ -183,6 +184,7 @@ struct AppState {
     status_detail: String,
     stats_text: String,
     ip_text: String,
+    ip_place: String,
     ip_checking: bool,
     ip_req_gen: u64,
     dot_state: DotState,
@@ -205,6 +207,7 @@ struct AppState {
     hwnd_status: HWND,
     hwnd_ip_lbl: HWND,
     hwnd_ip: HWND,
+    hwnd_ip_city: HWND,
     hwnd_ip_refresh: HWND,
     hwnd_stats: HWND,
     hwnd_account: HWND,
@@ -351,6 +354,7 @@ fn refresh_ui(st: &AppState) {
     set_text(st.hwnd_status_title, &st.status_title);
     set_text(st.hwnd_status, &st.status_detail);
     set_text(st.hwnd_ip, &st.ip_text);
+    set_text(st.hwnd_ip_city, &st.ip_place);
     set_text(st.hwnd_stats, &st.stats_text);
     set_text(
         st.hwnd_account,
@@ -422,7 +426,9 @@ fn start_ip_check(st: &mut AppState, delay_ms: u64, retry_once: bool) {
     let gen = st.ip_req_gen;
     st.ip_checking = true;
     st.ip_text = "Checking...".to_string();
+    st.ip_place.clear();
     set_text(st.hwnd_ip, &st.ip_text);
+    set_text(st.hwnd_ip_city, &st.ip_place);
     unsafe {
         EnableWindow(st.hwnd_ip_refresh, 0);
     }
@@ -1127,6 +1133,7 @@ unsafe extern "system" fn wnd_proc(
                     || ctrl == st.hwnd_status
                     || ctrl == st.hwnd_ip_lbl
                     || ctrl == st.hwnd_ip
+                    || ctrl == st.hwnd_ip_city
                     || ctrl == st.hwnd_stats;
                 SetBkMode(hdc, OPAQUE as i32);
                 if in_card {
@@ -1256,24 +1263,24 @@ unsafe extern "system" fn wnd_proc(
             if let Some(st) = get_state(hwnd) {
                 if res.gen == st.ip_req_gen {
                     st.ip_checking = false;
-                    st.ip_text = match res.ip {
+                    match &res.ip {
                         Ok(info) => {
-                            let place = if !info.city.is_empty() && !info.country.is_empty() {
+                            st.ip_text = info.ip.clone();
+                            st.ip_place = if !info.city.is_empty() && !info.country.is_empty() {
                                 format!("{}, {}", info.city, info.country)
                             } else if !info.city.is_empty() {
-                                info.city
+                                info.city.clone()
                             } else {
-                                info.country
+                                info.country.clone()
                             };
-                            if place.is_empty() {
-                                info.ip
-                            } else {
-                                format!("{} ({})", info.ip, place)
-                            }
                         }
-                        Err(_) => "Unavailable".to_string(),
-                    };
+                        Err(_) => {
+                            st.ip_text = "Unavailable".to_string();
+                            st.ip_place.clear();
+                        }
+                    }
                     set_text(st.hwnd_ip, &st.ip_text);
+                    set_text(st.hwnd_ip_city, &st.ip_place);
                     EnableWindow(st.hwnd_ip_refresh, 1);
                 }
             }
@@ -1663,7 +1670,7 @@ pub fn run() -> Result<(), String> {
             200,
             200,
             424,
-            438,
+            456,
             null_mut(),
             null_mut(),
             hinst,
@@ -1691,7 +1698,7 @@ pub fn run() -> Result<(), String> {
         // Size & center window for actual monitor DPI.
         let dpi = GetDpiForWindow(hwnd).max(96);
         let cw = scale(424, dpi);
-        let ch = scale(438, dpi);
+        let ch = scale(456, dpi);
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -1722,7 +1729,7 @@ pub fn run() -> Result<(), String> {
 
         // Card geometry.
         let card_y = scale(52, dpi);
-        let card_h = scale(126, dpi);
+        let card_h = scale(144, dpi);
         let card_rect = RECT {
             left: pad,
             top: card_y,
@@ -1740,7 +1747,7 @@ pub fn run() -> Result<(), String> {
             right: cx + dot_d,
             bottom: card_y + scale(19, dpi) + dot_d,
         };
-        let footer_div_y = scale(362, dpi);
+        let footer_div_y = scale(380, dpi);
 
         let layout = AppLayout {
             dpi,
@@ -1812,7 +1819,7 @@ pub fn run() -> Result<(), String> {
 
         let ip_lbl_w = scale(62, dpi);
         let ref_w = scale(58, dpi);
-        let ip_row_y = card_y + scale(68, dpi);
+        let ip_row_y = card_y + scale(66, dpi);
         let hwnd_ip_lbl = make_ctrl(
             "STATIC",
             "Public IP",
@@ -1839,6 +1846,19 @@ pub fn run() -> Result<(), String> {
             ID_IP_VAL,
             fonts.ip,
         );
+        let hwnd_ip_city = make_ctrl(
+            "STATIC",
+            "",
+            0,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_ENDELLIPSIS_FLAG,
+            cx,
+            card_y + scale(93, dpi),
+            c_inner_w,
+            scale(17, dpi),
+            hwnd,
+            ID_IP_CITY,
+            fonts.small,
+        );
         let hwnd_ip_refresh = make_ctrl(
             "BUTTON",
             "Refresh",
@@ -1858,7 +1878,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_ENDELLIPSIS_FLAG,
             cx,
-            card_y + scale(98, dpi),
+            card_y + scale(116, dpi),
             c_inner_w,
             scale(18, dpi),
             hwnd,
@@ -1867,7 +1887,7 @@ pub fn run() -> Result<(), String> {
         );
 
         // Location & options.
-        let loc_y = scale(192, dpi);
+        let loc_y = scale(210, dpi);
         let loc_lbl_w = scale(64, dpi);
         let _loc_lbl = make_ctrl(
             "STATIC",
@@ -1907,7 +1927,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
             pad,
-            scale(228, dpi),
+            scale(246, dpi),
             inner_w,
             scale(22, dpi),
             hwnd,
@@ -1920,7 +1940,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
             pad,
-            scale(252, dpi),
+            scale(270, dpi),
             inner_w,
             scale(22, dpi),
             hwnd,
@@ -1933,7 +1953,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
             pad,
-            scale(276, dpi),
+            scale(294, dpi),
             inner_w,
             scale(22, dpi),
             hwnd,
@@ -1947,7 +1967,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_OWNERDRAW as u32),
             pad,
-            scale(310, dpi),
+            scale(328, dpi),
             inner_w,
             scale(38, dpi),
             hwnd,
@@ -1962,7 +1982,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG,
             pad,
-            scale(372, dpi),
+            scale(390, dpi),
             inner_w,
             scale(18, dpi),
             hwnd,
@@ -1971,7 +1991,7 @@ pub fn run() -> Result<(), String> {
         );
         let gap = scale(8, dpi);
         let btn_w = (inner_w - gap * 2) / 3;
-        let row_y = scale(394, dpi);
+        let row_y = scale(412, dpi);
         let hwnd_oauth = make_ctrl(
             "BUTTON",
             "OAuth Login",
@@ -2023,6 +2043,7 @@ pub fn run() -> Result<(), String> {
             },
             stats_text: "Idle".to_string(),
             ip_text: "\u{2014}".to_string(),
+            ip_place: String::new(),
             ip_checking: false,
             ip_req_gen: 0,
             dot_state: DotState::Idle,
@@ -2052,6 +2073,7 @@ pub fn run() -> Result<(), String> {
             hwnd_status,
             hwnd_ip_lbl,
             hwnd_ip,
+            hwnd_ip_city,
             hwnd_ip_refresh,
             hwnd_stats,
             hwnd_account,
