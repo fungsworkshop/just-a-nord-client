@@ -624,6 +624,31 @@ impl ActiveTunnel {
             Err(code) => driver_log_line("app", &format!("stats unavailable after wait: error {code}")),
         }
 
+        // Read back the tunnel interface state: a 'General failure' ping usually means the
+        // adapter is not connected / the address is not usable in the IP stack's eyes.
+        let mut probe: MIB_IPINTERFACE_ROW = unsafe { zeroed() };
+        unsafe {
+            InitializeIpInterfaceEntry(&mut probe);
+        }
+        probe.Family = AF_INET;
+        probe.InterfaceLuid = luid;
+        if unsafe { GetIpInterfaceEntry(&mut probe) } == 0 {
+            driver_log_line(
+                "app",
+                &format!(
+                    "tunnel iface state: ifindex={} connected={} metric={} mtu={} weak_host_send={} auto_metric={}",
+                    probe.InterfaceIndex,
+                    probe.Connected,
+                    probe.Metric,
+                    probe.NlMtu,
+                    probe.WeakHostSend,
+                    probe.UseAutomaticMetric
+                ),
+            );
+        } else {
+            driver_log_line("app", "tunnel iface state: GetIpInterfaceEntry failed");
+        }
+
         Ok(tunnel)
     }
 
