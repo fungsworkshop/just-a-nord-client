@@ -91,6 +91,7 @@ const ID_IP_VAL: usize = 23;
 const ID_BTN_IP_REFRESH: usize = 24;
 const ID_IP_CITY: usize = 25;
 const ID_CITY_LBL: usize = 26;
+const ID_STARTUP_CHK: usize = 27;
 
 const IDM_OPEN: usize = 200;
 const IDM_STATUS: usize = 201;
@@ -220,6 +221,7 @@ struct AppState {
     hwnd_ks: HWND,
     hwnd_min: HWND,
     hwnd_auto: HWND,
+    hwnd_startup: HWND,
     hwnd_connect: HWND,
     hwnd_oauth: HWND,
     hwnd_token: HWND,
@@ -459,6 +461,12 @@ fn refresh_ui(st: &AppState) {
             st.hwnd_auto,
             BM_SETCHECK,
             usize::from(st.settings.auto_connect),
+            0,
+        );
+        SendMessageW(
+            st.hwnd_startup,
+            BM_SETCHECK,
+            usize::from(st.settings.run_at_startup),
             0,
         );
     }
@@ -1182,7 +1190,8 @@ unsafe extern "system" fn wnd_proc(
                     || ctrl == st.hwnd_loc_lbl
                     || ctrl == st.hwnd_ks
                     || ctrl == st.hwnd_min
-                    || ctrl == st.hwnd_auto;
+                    || ctrl == st.hwnd_auto
+                    || ctrl == st.hwnd_startup;
                 SetBkMode(hdc, OPAQUE as i32);
                 if in_card {
                     SetBkColor(hdc, CLR_CARD);
@@ -1199,6 +1208,7 @@ unsafe extern "system" fn wnd_proc(
                         || ctrl == st.hwnd_ks
                         || ctrl == st.hwnd_min
                         || ctrl == st.hwnd_auto
+                        || ctrl == st.hwnd_startup
                     {
                         CLR_TEXT
                     } else {
@@ -1469,6 +1479,17 @@ unsafe extern "system" fn wnd_proc(
                             SendMessageW(st.hwnd_auto, BM_GETCHECK, 0, 0) != 0;
                         settings::save(&st.settings);
                     }
+                    ID_STARTUP_CHK => {
+                        let want = SendMessageW(st.hwnd_startup, BM_GETCHECK, 0, 0) != 0;
+                        match settings::set_startup_enabled(want) {
+                            Ok(()) => st.settings.run_at_startup = want,
+                            Err(err) => {
+                                st.settings.run_at_startup = settings::is_startup_enabled();
+                                st.status_detail = err;
+                                refresh_ui(st);
+                            }
+                        }
+                    }
                     ID_BTN_IP_REFRESH => {
                         start_ip_check(st, 0, false);
                     }
@@ -1708,7 +1729,7 @@ pub fn run() -> Result<(), String> {
             200,
             200,
             420,
-            426,
+            450,
             null_mut(),
             null_mut(),
             hinst,
@@ -1736,7 +1757,7 @@ pub fn run() -> Result<(), String> {
         // Size & center window for actual monitor DPI.
         let dpi = GetDpiForWindow(hwnd).max(96);
         let cw = scale(420, dpi);
-        let ch = scale(426, dpi);
+        let ch = scale(450, dpi);
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -1777,14 +1798,14 @@ pub fn run() -> Result<(), String> {
 
         // Card 2: Settings card geometry.
         let scard_y = scale(174, dpi);
-        let scard_h = scale(128, dpi);
+        let scard_h = scale(152, dpi);
         let settings_card_rect = RECT {
             left: pad,
             top: scard_y,
             right: pad + inner_w,
             bottom: scard_y + scard_h,
         };
-        let footer_div_y = scale(370, dpi);
+        let footer_div_y = scale(394, dpi);
 
         let layout = AppLayout {
             dpi,
@@ -1995,6 +2016,19 @@ pub fn run() -> Result<(), String> {
             ID_AUTO_CHK,
             fonts.regular,
         );
+        let hwnd_startup = make_ctrl(
+            "BUTTON",
+            "Run at Windows startup",
+            0,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
+            cx,
+            scard_y + scale(120, dpi),
+            c_inner_w,
+            scale(22, dpi),
+            hwnd,
+            ID_STARTUP_CHK,
+            fonts.regular,
+        );
 
         let hwnd_connect = make_ctrl(
             "BUTTON",
@@ -2002,7 +2036,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_OWNERDRAW as u32),
             pad,
-            scale(316, dpi),
+            scale(340, dpi),
             inner_w,
             scale(40, dpi),
             hwnd,
@@ -2012,7 +2046,7 @@ pub fn run() -> Result<(), String> {
 
         // Balanced footer bar.
         let gap = scale(8, dpi);
-        let row_y = scale(382, dpi);
+        let row_y = scale(406, dpi);
         let btn_w = (inner_w - gap) / 2;
         let hwnd_account = make_ctrl(
             "STATIC",
@@ -2120,6 +2154,7 @@ pub fn run() -> Result<(), String> {
             hwnd_ks,
             hwnd_min,
             hwnd_auto,
+            hwnd_startup,
             hwnd_connect,
             hwnd_oauth,
             hwnd_token,

@@ -1,6 +1,6 @@
 [package]
 name = "just-a-nord-client"
-version = "0.9.7"
+version = "0.9.8"
 edition = "2021"
 description = "Just a Nord Client — 100% native ultralightweight Windows GUI NordVPN client in Rust"
 license = "MIT"
