@@ -69,22 +69,66 @@ pub fn oauth_start(http: &dyn HttpClient) -> Result<OAuthSession, String> {
     })
 }
 
+fn extract_query_param(input: &str, key: &str) -> Option<Result<String, String>> {
+    let needle = format!("{key}=");
+    for (pos, _) in input.match_indices(&needle) {
+        // Ensure we matched a whole parameter name (start of string or preceded by ? / & / ; / whitespace).
+        if pos > 0 {
+            let prev = input.as_bytes()[pos - 1];
+            if prev != b'?' && prev != b'&' && prev != b';' && !prev.is_ascii_whitespace() {
+                continue;
+            }
+        }
+        let rest = &input[pos + needle.len()..];
+        let tok = rest
+            .split(['&', '#', ' '])
+            .next()
+            .unwrap_or(rest)
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'');
+        return if tok.is_empty() {
+            Some(Err(format!("{key} parameter is empty")))
+        } else {
+            Some(Ok(tok.to_string()))
+        };
+    }
+    None
+}
+
 /// Accepts either a raw `exchange_token` or a full `nordvpn://` callback URL containing it.
 pub fn extract_exchange_token(input: &str) -> Result<String, String> {
-    let trimmed = input.trim();
+    let trimmed = input.trim().trim_matches('"').trim_matches('\'');
     if trimmed.is_empty() {
         return Err("exchange_token cannot be empty".to_string());
     }
-
-    if let Some(pos) = trimmed.find("exchange_token=") {
-        let rest = &trimmed[pos + "exchange_token=".len()..];
-        let tok = rest.split('&').next().unwrap_or(rest).trim();
-        if tok.is_empty() {
-            return Err("exchange_token parameter is empty".to_string());
-        }
-        return Ok(tok.to_string());
+    if let Some(res) = extract_query_param(trimmed, "exchange_token") {
+        return res;
     }
+    Ok(trimmed.to_string())
+}
 
+/// Accepts either a raw NordVPN Access Token or a URL containing `access_token=` / `token=`.
+/// Rejects OAuth `exchange_token=` callback URLs with guidance because they require an active
+/// OAuth Login session (PKCE verifier + attempt).
+#[cfg(any(windows, test))]
+pub fn extract_access_token(input: &str) -> Result<String, String> {
+    let trimmed = input.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return Err("Access token cannot be empty".to_string());
+    }
+    if let Some(res) = extract_query_param(trimmed, "access_token") {
+        return res;
+    }
+    if extract_query_param(trimmed, "exchange_token").is_some() {
+        return Err(
+            "OAuth callback URL detected — click OAuth Login first, then paste the URL."
+                .to_string(),
+        );
+    }
+    if let Some(res) = extract_query_param(trimmed, "token") {
+        return res;
+    }
     Ok(trimmed.to_string())
 }
 
@@ -377,8 +421,31 @@ mod tests {
                 .unwrap(),
             "abc123"
         );
+        assert_eq!(
+            extract_exchange_token("nordvpn://login?exchange_token=abc456#frag").unwrap(),
+            "abc456"
+        );
         assert_eq!(extract_exchange_token("  xyz789  ").unwrap(), "xyz789");
         assert!(extract_exchange_token("   ").is_err());
         assert!(extract_exchange_token("nordvpn://login?exchange_token=&status=done").is_err());
+    }
+
+    #[test]
+    fn test_extract_access_token_variants() {
+        assert_eq!(extract_access_token("  deadbeef1234  ").unwrap(), "deadbeef1234");
+        assert_eq!(
+            extract_access_token("https://example.com/cb?foo=1&access_token=abc999&bar=2").unwrap(),
+            "abc999"
+        );
+        assert_eq!(
+            extract_access_token("nordvpn://auth?token=tok_xyz#done").unwrap(),
+            "tok_xyz"
+        );
+        assert!(
+            extract_access_token("nordvpn://login?action=login&exchange_token=ex123&status=done")
+                .is_err()
+        );
+        assert!(extract_access_token("https://example.com/?access_token=&x=1").is_err());
+        assert!(extract_access_token("   ").is_err());
     }
 }

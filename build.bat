@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 
-echo === nordlite self-bootstrapping build script ===
+echo === Just a Nord Client self-bootstrapping build script ===
 echo.
 
 set "OUT_DIR=dist"
@@ -88,7 +88,7 @@ if not exist "deps\wireguard-nt\wireguard.dll" (
     rmdir /s /q "!WG_EXT!" >nul 2>nul
 )
 
-rem --- 4. Build nordlite.exe ---
+rem --- 4. Build Just a Nord Client.exe ---
 if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
 
 if /I "%1"=="nightly" (
@@ -106,25 +106,25 @@ if /I "%1"=="nightly" (
         -Z build-std=std,panic_abort ^
         -Z build-std-features=panic_immediate_abort
     if errorlevel 1 exit /b 1
-    copy /Y "target\x86_64-pc-windows-msvc\release\nordlite.exe" "%OUT_DIR%\nordlite.exe" >nul
+    copy /Y "target\x86_64-pc-windows-msvc\release\just-a-nord-client.exe" "%OUT_DIR%\Just a Nord Client.exe" >nul
 ) else (
     echo [BUILD] Building release with stable Rust...
     cargo build --release
     if errorlevel 1 exit /b 1
-    copy /Y "target\release\nordlite.exe" "%OUT_DIR%\nordlite.exe" >nul
+    copy /Y "target\release\just-a-nord-client.exe" "%OUT_DIR%\Just a Nord Client.exe" >nul
 )
 
 copy /Y "deps\wireguard-nt\wireguard.dll" "%OUT_DIR%\wireguard.dll" >nul
 copy /Y "deps\wireguard-nt\LICENSE.txt" "%OUT_DIR%\LICENSE.txt" >nul 2>nul
 
-for %%F in ("%OUT_DIR%\nordlite.exe") do set "SIZE=%%~zF"
+for %%F in ("%OUT_DIR%\Just a Nord Client.exe") do set "SIZE=%%~zF"
 echo.
 echo [OK] Build complete!
-echo      %OUT_DIR%\nordlite.exe   (%SIZE% bytes)
+echo      %OUT_DIR%\Just a Nord Client.exe   (%SIZE% bytes)
 echo      %OUT_DIR%\wireguard.dll
 echo.
 echo Double-click or run:
-echo      %OUT_DIR%\nordlite.exe
+echo      "%OUT_DIR%\Just a Nord Client.exe"
 exit /b 0
 
 :download_file

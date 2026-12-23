@@ -37,7 +37,7 @@ impl HttpClient for WinHttpClient {
         auth_basic_token: Option<&str>,
         json_body: Option<&str>,
     ) -> Result<(u16, String), String> {
-        let ua = wide("nordlite/0.3");
+        let ua = wide("JustANordClient/0.9");
         let host = wide(API_HOST);
         let method_w = wide(method);
         let path_w = wide(path);
@@ -134,7 +134,7 @@ impl HttpClient for WinHttpClient {
 }
 
 fn https_get_plain(host: &str, path: &str, timeout_ms: i32) -> Result<String, String> {
-    let ua = wide("nordlite/0.3");
+    let ua = wide("JustANordClient/0.9");
     let host_w = wide(host);
     let method_w = wide("GET");
     let path_w = wide(path);

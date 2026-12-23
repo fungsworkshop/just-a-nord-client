@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-      version="0.3.0.0"
+      version="0.9.0.0"
       processorArchitecture="*"
-      name="nordlite"
+      name="JustANordClient"
       type="win32"/>
-  <description>Just a NordVPN Client</description>
+  <description>Just a Nord Client</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity

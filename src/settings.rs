@@ -1,4 +1,4 @@
-//! Persistent user settings stored in Windows Registry (`HKCU\Software\nordlite`).
+//! Persistent user settings stored in Windows Registry (`HKCU\Software\Just a Nord Client`).
 
 use core::ptr::{null, null_mut};
 use windows_sys::Win32::System::Registry::{
@@ -6,7 +6,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD,
 };
 
-const SUBKEY: &str = "Software\\nordlite";
+const SUBKEY: &str = "Software\\Just a Nord Client";
 
 #[derive(Debug, Clone)]
 pub struct Settings {

@@ -12,15 +12,19 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontIndirectW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint,
-    FillRect, GetStockObject, GetSysColorBrush, InvalidateRect, LineTo, MoveToEx, RoundRect,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, COLOR_BTNFACE, DEFAULT_GUI_FONT,
-    FW_SEMIBOLD, HBRUSH, HDC, HGDIOBJ, NULL_PEN, OPAQUE, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, CreateFontIndirectW, CreatePen, CreateSolidBrush, DeleteObject, DrawFocusRect,
+    DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject, GetSysColorBrush, InvalidateRect,
+    LineTo, MoveToEx, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    COLOR_BTNFACE, DEFAULT_GUI_FONT, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_SEMIBOLD, HBRUSH,
+    HDC, HGDIOBJ, NULL_PEN, OPAQUE, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-use windows_sys::Win32::UI::Controls::{InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX};
+use windows_sys::Win32::UI::Controls::{
+    InitCommonControlsEx, DRAWITEMSTRUCT, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
+};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::Shell::{
@@ -28,23 +32,24 @@ use windows_sys::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW,
-    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, ES_LEFT, ES_PASSWORD, GWLP_USERDATA, IDCANCEL, IDC_ARROW, IDI_SHIELD, IDOK,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW,
-    NONCLIENTMETRICSW, SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN, SPI_GETNONCLIENTMETRICS,
-    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_PAINT, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    AdjustWindowRectEx, AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+    DispatchMessageW, DrawIconEx, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindowVisible, KillTimer,
+    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
+    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
+    CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW, DI_NORMAL,
+    ES_AUTOHSCROLL, ES_LEFT, ES_PASSWORD, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDCANCEL,
+    IDC_ARROW, IDI_SHIELD, IDOK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MSG, MSGFLT_ALLOW, NONCLIENTMETRICSW, SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN,
+    SPI_GETNONCLIENTMETRICS, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_COPYDATA,
+    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENDSESSION, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFONT, WM_SETICON, WM_SIZE,
+    WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
+    WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 pub const WM_SHOW_EXISTING: u32 = WM_APP + 10;
@@ -63,6 +68,13 @@ const SS_NOPREFIX_FLAG: u32 = 0x0000_0080;
 const SS_CENTERIMAGE_FLAG: u32 = 0x0000_0200;
 const SS_ENDELLIPSIS_FLAG: u32 = 0x0000_4000;
 
+const APP_NAME: &str = "Just a Nord Client";
+
+const ICON_PNG_16: &[u8] = include_bytes!("../resources/icon_16.png");
+const ICON_PNG_32: &[u8] = include_bytes!("../resources/icon_32.png");
+const ICON_PNG_64: &[u8] = include_bytes!("../resources/icon_64.png");
+
+const ID_BRAND_LBL: usize = 8;
 const ID_STATUS_TITLE: usize = 9;
 const ID_STATUS_LBL: usize = 10;
 const ID_STATS_LBL: usize = 11;
@@ -87,20 +99,29 @@ const IDM_DISCONNECT: usize = 203;
 const IDM_KILLSWITCH: usize = 204;
 const IDM_EXIT: usize = 299;
 
-const DLG_CLASS: &str = "NordLiteInputDialog";
+const DLG_CLASS: &str = "JustANordClientInputDialog";
 const ID_DLG_EDIT: usize = 301;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
-const CLR_BG: u32 = rgb(245, 246, 248);
+// NordVPN brand blue color palette
+const CLR_BRAND: u32 = rgb(0x46, 0x87, 0xFF);
+const CLR_BRAND_PRESSED: u32 = rgb(0x2F, 0x6F, 0xEB);
+const CLR_WHITE: u32 = rgb(255, 255, 255);
+const CLR_BG: u32 = rgb(245, 246, 249);
 const CLR_CARD: u32 = rgb(255, 255, 255);
-const CLR_BORDER: u32 = rgb(220, 224, 232);
-const CLR_DIVIDER: u32 = rgb(235, 238, 242);
+const CLR_BORDER: u32 = rgb(220, 225, 234);
+const CLR_DIVIDER: u32 = rgb(235, 239, 245);
 const CLR_TEXT: u32 = rgb(20, 24, 33);
-const CLR_MUTED: u32 = rgb(96, 106, 120);
-const CLR_DOT_IDLE: u32 = rgb(156, 163, 175);
+const CLR_MUTED: u32 = rgb(94, 104, 120);
+const CLR_BTN_SEC: u32 = rgb(230, 234, 242);
+const CLR_BTN_SEC_PRESSED: u32 = rgb(212, 219, 232);
+const CLR_BTN_DISABLED: u32 = rgb(206, 214, 226);
+const CLR_TEXT_DISABLED: u32 = rgb(120, 130, 145);
+
+const CLR_DOT_IDLE: u32 = rgb(148, 163, 184);
 const CLR_DOT_OK: u32 = rgb(22, 163, 74);
 const CLR_DOT_WARN: u32 = rgb(217, 119, 6);
 const CLR_DOT_ERR: u32 = rgb(220, 38, 38);
@@ -120,6 +141,11 @@ const PROFILES: &[(&str, bool, Option<&str>)] = &[
     ("Australia (au)", false, Some("au")),
 ];
 
+fn display_version() -> &'static str {
+    let raw = env!("CARGO_PKG_VERSION");
+    raw.strip_suffix(".0").unwrap_or(raw)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DotState {
     Idle,
@@ -133,8 +159,18 @@ struct IpResult {
     ip: Result<String, String>,
 }
 
+struct AppIcons {
+    small: HICON,
+    big: HICON,
+    header: HICON,
+    own_small: bool,
+    own_big: bool,
+    own_header: bool,
+}
+
 struct AppLayout {
     dpi: u32,
+    logo_rect: RECT,
     card_rect: RECT,
     card_div_y: i32,
     footer_div_y: i32,
@@ -157,13 +193,15 @@ struct AppState {
     tunnel: Option<ActiveTunnel>,
     pending_oauth: Option<OAuthSession>,
     layout: AppLayout,
+    icons: AppIcons,
     custom_fonts: Vec<HGDIOBJ>,
     font: HGDIOBJ,
+    font_btn: HGDIOBJ,
     brush_bg: HBRUSH,
     brush_card: HBRUSH,
     hwnd: HWND,
-    hwnd_status_title: HWND,
     hwnd_version: HWND,
+    hwnd_status_title: HWND,
     hwnd_status: HWND,
     hwnd_ip_lbl: HWND,
     hwnd_ip: HWND,
@@ -186,6 +224,23 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn scale(px: i32, dpi: u32) -> i32 {
     (((px as i64) * (dpi as i64) + 48) / 96) as i32
+}
+
+unsafe fn load_png_icon(bytes: &[u8], size: i32) -> (HICON, bool) {
+    let icon = CreateIconFromResourceEx(
+        bytes.as_ptr(),
+        bytes.len() as u32,
+        1,
+        0x0003_0000,
+        size,
+        size,
+        0,
+    );
+    if !icon.is_null() {
+        (icon, true)
+    } else {
+        (LoadIconW(null_mut(), IDI_SHIELD), false)
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -219,21 +274,28 @@ fn set_text(hwnd: HWND, text: &str) {
 fn set_dot_state(st: &mut AppState, next: DotState) {
     if st.dot_state != next {
         st.dot_state = next;
+        let accent = RECT {
+            left: st.layout.card_rect.left,
+            top: st.layout.card_rect.top,
+            right: st.layout.card_rect.right,
+            bottom: st.layout.card_rect.top + scale(6, st.layout.dpi),
+        };
         unsafe {
             InvalidateRect(st.hwnd, &st.layout.dot_rect, 0);
+            InvalidateRect(st.hwnd, &accent, 0);
             InvalidateRect(st.hwnd_status_title, null(), 1);
         }
     }
 }
 
-fn set_tray_tip(hwnd: HWND, msg_id: u32, tip: &str) {
+fn set_tray_tip(hwnd: HWND, hicon: HICON, msg_id: u32, tip: &str) {
     let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
-    nid.hIcon = unsafe { LoadIconW(null_mut(), IDI_SHIELD) };
+    nid.hIcon = hicon;
     for (i, ch) in tip.encode_utf16().take(127).enumerate() {
         nid.szTip[i] = ch;
     }
@@ -302,15 +364,6 @@ fn refresh_ui(st: &AppState) {
         ),
     );
 
-    let btn_label = if st.connecting {
-        "Cancel"
-    } else if st.tunnel.is_some() {
-        "Disconnect"
-    } else {
-        "Connect"
-    };
-    set_text(st.hwnd_connect, btn_label);
-
     set_text(
         st.hwnd_token,
         if st.pending_oauth.is_some() {
@@ -339,6 +392,7 @@ fn refresh_ui(st: &AppState) {
             st.hwnd_logout,
             i32::from(st.signed_in && !st.connecting && st.tunnel.is_none()),
         );
+        InvalidateRect(st.hwnd_connect, null(), 0);
 
         SendMessageW(st.hwnd_ks, BM_SETCHECK, usize::from(st.settings.killswitch), 0);
         SendMessageW(
@@ -356,11 +410,11 @@ fn refresh_ui(st: &AppState) {
     }
 
     let tip = if let Some(tunnel) = st.tunnel.as_ref() {
-        format!("nordlite — {} ({})", st.status_title, tunnel.server().hostname)
+        format!("{APP_NAME} \u{2014} {} ({})", st.status_title, tunnel.server().hostname)
     } else {
-        format!("nordlite — {}", st.status_title)
+        format!("{APP_NAME} \u{2014} {}", st.status_title)
     };
-    set_tray_tip(st.hwnd, NIM_MODIFY, &tip);
+    set_tray_tip(st.hwnd, st.icons.small, NIM_MODIFY, &tip);
 }
 
 fn start_ip_check(st: &mut AppState, delay_ms: u64, retry_once: bool) {
@@ -535,7 +589,18 @@ fn finish_oauth_with_input(st: &mut AppState, callback_input: String) {
     });
 }
 
-fn start_token_login(st: &mut AppState, token: String) {
+fn start_token_login(st: &mut AppState, raw_input: String) {
+    let token = match nord_api::extract_access_token(&raw_input) {
+        Ok(tok) => tok,
+        Err(err) => {
+            st.status_title = "Login failed".to_string();
+            st.status_detail = err;
+            set_dot_state(st, DotState::Error);
+            refresh_ui(st);
+            return;
+        }
+    };
+
     st.status_title = "Signing in...".to_string();
     st.status_detail = "Validating Access Token...".to_string();
     set_dot_state(st, DotState::Connecting);
@@ -573,7 +638,7 @@ fn show_tray_menu(st: &AppState) {
         if menu.is_null() {
             return;
         }
-        let open_w = wide("Open nordlite");
+        let open_w = wide(&format!("Open {APP_NAME}"));
         AppendMenuW(menu, MF_STRING, IDM_OPEN, open_w.as_ptr());
         let status_label = if let Some(t) = st.tunnel.as_ref() {
             format!("{} ({})", st.status_title, t.server().hostname)
@@ -689,6 +754,7 @@ unsafe fn prompt_input_dialog(
     prompt: &str,
     password: bool,
     font: HGDIOBJ,
+    hicon: HICON,
 ) -> Option<String> {
     let hinst: HINSTANCE = GetModuleHandleW(null());
     let cls_w = wide(DLG_CLASS);
@@ -698,7 +764,7 @@ unsafe fn prompt_input_dialog(
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinst,
-        hIcon: LoadIconW(null_mut(), IDI_SHIELD),
+        hIcon: hicon,
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
         hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
         lpszMenuName: null(),
@@ -707,8 +773,8 @@ unsafe fn prompt_input_dialog(
     RegisterClassW(&wc);
 
     let dpi = GetDpiForWindow(owner).max(96);
-    let cw = scale(380, dpi);
-    let ch = scale(128, dpi);
+    let cw = scale(400, dpi);
+    let ch = scale(130, dpi);
     let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
     let ex_style = WS_EX_DLGMODALFRAME;
     let mut rect = RECT {
@@ -740,6 +806,7 @@ unsafe fn prompt_input_dialog(
     if dlg.is_null() {
         return None;
     }
+    SendMessageW(dlg, WM_SETICON, ICON_SMALL as WPARAM, hicon as LPARAM);
 
     let _lbl = make_ctrl(
         "STATIC",
@@ -780,7 +847,7 @@ unsafe fn prompt_input_dialog(
         0,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_DEFPUSHBUTTON as u32),
         cw - scale(186, dpi),
-        scale(82, dpi),
+        scale(84, dpi),
         scale(82, dpi),
         scale(28, dpi),
         dlg,
@@ -793,7 +860,7 @@ unsafe fn prompt_input_dialog(
         0,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32),
         cw - scale(96, dpi),
-        scale(82, dpi),
+        scale(84, dpi),
         scale(82, dpi),
         scale(28, dpi),
         dlg,
@@ -877,6 +944,80 @@ fn shutdown_and_destroy(st: &mut AppState) {
     }
 }
 
+fn dot_color_for(state: DotState) -> u32 {
+    match state {
+        DotState::Idle => CLR_DOT_IDLE,
+        DotState::Connecting => CLR_DOT_WARN,
+        DotState::Connected => CLR_DOT_OK,
+        DotState::Error => CLR_DOT_ERR,
+    }
+}
+
+unsafe fn draw_connect_button(dis: &DRAWITEMSTRUCT, st: &AppState) {
+    let hdc = dis.hDC;
+    let rc = dis.rcItem;
+    let disabled = (dis.itemState & ODS_DISABLED) != 0;
+    let pressed = (dis.itemState & ODS_SELECTED) != 0;
+    let focused = (dis.itemState & ODS_FOCUS) != 0;
+    let is_primary = !st.connecting && st.tunnel.is_none();
+
+    FillRect(hdc, &rc, st.brush_bg);
+
+    let (bg_color, fg_color, border_color) = if disabled {
+        (CLR_BTN_DISABLED, CLR_TEXT_DISABLED, CLR_BTN_DISABLED)
+    } else if is_primary {
+        let bg = if pressed { CLR_BRAND_PRESSED } else { CLR_BRAND };
+        (bg, CLR_WHITE, bg)
+    } else {
+        let bg = if pressed { CLR_BTN_SEC_PRESSED } else { CLR_BTN_SEC };
+        (bg, CLR_TEXT, CLR_BORDER)
+    };
+
+    let pen = CreatePen(PS_SOLID as i32, 1, border_color);
+    let brush = CreateSolidBrush(bg_color);
+    let old_pen = SelectObject(hdc, pen);
+    let old_brush = SelectObject(hdc, brush);
+    let r = scale(6, st.layout.dpi);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, r, r);
+
+    let label = if st.connecting {
+        "Cancel"
+    } else if st.tunnel.is_some() {
+        "Disconnect"
+    } else {
+        "Connect"
+    };
+    let mut w = wide(label);
+    let old_font = SelectObject(hdc, st.font_btn);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, fg_color);
+    let mut text_rc = rc;
+    DrawTextW(
+        hdc,
+        w.as_mut_ptr(),
+        (w.len() - 1) as i32,
+        &mut text_rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    if focused && !disabled {
+        let pad = scale(3, st.layout.dpi);
+        let focus_rc = RECT {
+            left: rc.left + pad,
+            top: rc.top + pad,
+            right: rc.right - pad,
+            bottom: rc.bottom - pad,
+        };
+        DrawFocusRect(hdc, &focus_rc);
+    }
+
+    SelectObject(hdc, old_font);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
 unsafe fn paint_main_window(hwnd: HWND, st: &AppState) {
     let mut ps: PAINTSTRUCT = zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -887,14 +1028,44 @@ unsafe fn paint_main_window(hwnd: HWND, st: &AppState) {
     FillRect(hdc, &ps.rcPaint, st.brush_bg);
 
     let dpi = st.layout.dpi;
-    let c = st.layout.card_rect;
-    let radius = scale(8, dpi);
+
+    // Header brand logo.
+    let lr = st.layout.logo_rect;
+    DrawIconEx(
+        hdc,
+        lr.left,
+        lr.top,
+        st.icons.header,
+        lr.right - lr.left,
+        lr.bottom - lr.top,
+        0,
+        null_mut(),
+        DI_NORMAL,
+    );
 
     // Rounded white status card with crisp 1px border.
+    let c = st.layout.card_rect;
+    let radius = scale(8, dpi);
     let border_pen = CreatePen(PS_SOLID as i32, 1, CLR_BORDER);
     let old_pen = SelectObject(hdc, border_pen);
     let old_brush = SelectObject(hdc, st.brush_card);
     RoundRect(hdc, c.left, c.top, c.right, c.bottom, radius, radius);
+
+    // Thin top accent bar (NordVPN blue when idle, status color when active/error).
+    let accent_color = if st.dot_state == DotState::Idle {
+        CLR_BRAND
+    } else {
+        dot_color_for(st.dot_state)
+    };
+    let accent_brush = CreateSolidBrush(accent_color);
+    let accent_rc = RECT {
+        left: c.left + scale(6, dpi),
+        top: c.top + 1,
+        right: c.right - scale(6, dpi),
+        bottom: c.top + scale(4, dpi),
+    };
+    FillRect(hdc, &accent_rc, accent_brush);
+    DeleteObject(accent_brush);
 
     // Subtle divider inside status card separating server line and Public IP row.
     let div_pen = CreatePen(PS_SOLID as i32, 1, CLR_DIVIDER);
@@ -909,13 +1080,7 @@ unsafe fn paint_main_window(hwnd: HWND, st: &AppState) {
     LineTo(hdc, c.right, st.layout.footer_div_y);
 
     // Colored status indicator dot.
-    let dot_color = match st.dot_state {
-        DotState::Idle => CLR_DOT_IDLE,
-        DotState::Connecting => CLR_DOT_WARN,
-        DotState::Connected => CLR_DOT_OK,
-        DotState::Error => CLR_DOT_ERR,
-    };
-    let dot_brush = CreateSolidBrush(dot_color);
+    let dot_brush = CreateSolidBrush(dot_color_for(st.dot_state));
     SelectObject(hdc, GetStockObject(NULL_PEN));
     SelectObject(hdc, dot_brush);
     let d = st.layout.dot_rect;
@@ -944,12 +1109,21 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_DRAWITEM => {
+            let dis_ptr = lparam as *const DRAWITEMSTRUCT;
+            if !dis_ptr.is_null() && wparam == ID_BTN_CONNECT {
+                if let Some(st) = get_state(hwnd) {
+                    draw_connect_button(&*dis_ptr, st);
+                    return 1;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CTLCOLORSTATIC => {
             let hdc = wparam as HDC;
             let ctrl = lparam as HWND;
             if let Some(st) = get_state(hwnd) {
                 let in_card = ctrl == st.hwnd_status_title
-                    || ctrl == st.hwnd_version
                     || ctrl == st.hwnd_status
                     || ctrl == st.hwnd_ip_lbl
                     || ctrl == st.hwnd_ip
@@ -964,7 +1138,7 @@ unsafe extern "system" fn wnd_proc(
                             CLR_TEXT
                         }
                     } else if ctrl == st.hwnd_ip {
-                        CLR_TEXT
+                        CLR_BRAND_PRESSED
                     } else {
                         CLR_MUTED
                     };
@@ -972,7 +1146,7 @@ unsafe extern "system" fn wnd_proc(
                     return st.brush_card as LRESULT;
                 }
                 SetBkColor(hdc, CLR_BG);
-                let color = if ctrl == st.hwnd_account {
+                let color = if ctrl == st.hwnd_version || ctrl == st.hwnd_account {
                     CLR_MUTED
                 } else {
                     CLR_TEXT
@@ -1226,6 +1400,7 @@ unsafe extern "system" fn wnd_proc(
                     ID_BTN_OAUTH => start_oauth_flow(st),
                     ID_BTN_TOKEN => {
                         let font = st.font;
+                        let icon = st.icons.small;
                         if st.pending_oauth.is_some() {
                             if let Some(cb) = prompt_input_dialog(
                                 hwnd,
@@ -1233,15 +1408,17 @@ unsafe extern "system" fn wnd_proc(
                                 "Paste nordvpn:// callback URL or exchange_token:",
                                 false,
                                 font,
+                                icon,
                             ) {
                                 finish_oauth_with_input(st, cb);
                             }
                         } else if let Some(tok) = prompt_input_dialog(
                             hwnd,
                             "NordVPN Access Token",
-                            "Enter your NordVPN Access Token:",
+                            "Enter Access Token or paste URL containing token:",
                             true,
                             font,
+                            icon,
                         ) {
                             start_token_login(st, tok);
                         }
@@ -1287,6 +1464,15 @@ unsafe extern "system" fn wnd_proc(
                     oauth_cb::unregister_handler();
                 }
                 st.tunnel = None;
+                if st.icons.own_header {
+                    DestroyIcon(st.icons.header);
+                }
+                if st.icons.own_big {
+                    DestroyIcon(st.icons.big);
+                }
+                if st.icons.own_small {
+                    DestroyIcon(st.icons.small);
+                }
                 for hf in st.custom_fonts.drain(..) {
                     if !hf.is_null() {
                         DeleteObject(hf);
@@ -1308,8 +1494,10 @@ unsafe extern "system" fn wnd_proc(
 
 struct UiFonts {
     regular: HGDIOBJ,
+    brand: HGDIOBJ,
     title: HGDIOBJ,
     ip: HGDIOBJ,
+    btn: HGDIOBJ,
     small: HGDIOBJ,
     owned: Vec<HGDIOBJ>,
 }
@@ -1324,14 +1512,25 @@ unsafe fn create_ui_fonts() -> UiFonts {
         0,
     ) != 0
     {
-        let mut owned = Vec::with_capacity(4);
+        let mut owned = Vec::with_capacity(6);
         let base_lf = ncm.lfMessageFont;
         let regular = CreateFontIndirectW(&base_lf);
         if !regular.is_null() {
             owned.push(regular);
 
+            let mut brand_lf = base_lf;
+            brand_lf.lfHeight = ((base_lf.lfHeight as f32) * 1.32).round() as i32;
+            brand_lf.lfWeight = FW_SEMIBOLD as i32;
+            let brand = CreateFontIndirectW(&brand_lf);
+            let brand_h = if !brand.is_null() {
+                owned.push(brand);
+                brand
+            } else {
+                regular
+            };
+
             let mut title_lf = base_lf;
-            title_lf.lfHeight = ((base_lf.lfHeight as f32) * 1.28).round() as i32;
+            title_lf.lfHeight = ((base_lf.lfHeight as f32) * 1.18).round() as i32;
             title_lf.lfWeight = FW_SEMIBOLD as i32;
             let title = CreateFontIndirectW(&title_lf);
             let title_h = if !title.is_null() {
@@ -1352,6 +1551,17 @@ unsafe fn create_ui_fonts() -> UiFonts {
                 regular
             };
 
+            let mut btn_lf = base_lf;
+            btn_lf.lfHeight = ((base_lf.lfHeight as f32) * 1.05).round() as i32;
+            btn_lf.lfWeight = FW_SEMIBOLD as i32;
+            let btn = CreateFontIndirectW(&btn_lf);
+            let btn_h = if !btn.is_null() {
+                owned.push(btn);
+                btn
+            } else {
+                regular
+            };
+
             let mut small_lf = base_lf;
             small_lf.lfHeight = ((base_lf.lfHeight as f32) * 0.92).round() as i32;
             let small = CreateFontIndirectW(&small_lf);
@@ -1364,8 +1574,10 @@ unsafe fn create_ui_fonts() -> UiFonts {
 
             return UiFonts {
                 regular,
+                brand: brand_h,
                 title: title_h,
                 ip: ip_h,
+                btn: btn_h,
                 small: small_h,
                 owned,
             };
@@ -1374,17 +1586,19 @@ unsafe fn create_ui_fonts() -> UiFonts {
     let fallback = GetStockObject(DEFAULT_GUI_FONT);
     UiFonts {
         regular: fallback,
+        brand: fallback,
         title: fallback,
         ip: fallback,
+        btn: fallback,
         small: fallback,
         owned: Vec::new(),
     }
 }
 
 pub fn run() -> Result<(), String> {
+    let ver = display_version();
     crate::wg::log_app_note(&format!(
-        "app started, nordlite {}, exe={:?}, LOCALAPPDATA={:?}",
-        env!("CARGO_PKG_VERSION"),
+        "app started, {APP_NAME} v{ver}, exe={:?}, LOCALAPPDATA={:?}",
         std::env::current_exe().ok(),
         std::env::var("LOCALAPPDATA").ok()
     ));
@@ -1399,6 +1613,9 @@ pub fn run() -> Result<(), String> {
         };
         InitCommonControlsEx(&icc);
 
+        let (small_icon, own_small) = load_png_icon(ICON_PNG_16, 16);
+        let (big_icon, own_big) = load_png_icon(ICON_PNG_32, 32);
+
         let brush_bg = CreateSolidBrush(CLR_BG);
         let brush_card = CreateSolidBrush(CLR_CARD);
 
@@ -1409,7 +1626,7 @@ pub fn run() -> Result<(), String> {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
-            hIcon: LoadIconW(null_mut(), IDI_SHIELD),
+            hIcon: big_icon,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: brush_bg,
             lpszMenuName: null(),
@@ -1421,26 +1638,31 @@ pub fn run() -> Result<(), String> {
         let hwnd = CreateWindowExW(
             0,
             cls_w.as_ptr(),
-            wide(&format!(
-                "nordlite {} \u{2014} Just a NordVPN Client",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .as_ptr(),
+            wide(&format!("{APP_NAME} v{ver}")).as_ptr(),
             style,
             200,
             200,
             400,
-            400,
+            438,
             null_mut(),
             null_mut(),
             hinst,
             null(),
         );
         if hwnd.is_null() {
+            if own_big {
+                DestroyIcon(big_icon);
+            }
+            if own_small {
+                DestroyIcon(small_icon);
+            }
             DeleteObject(brush_card);
             DeleteObject(brush_bg);
             return Err("Failed to create main window.".to_string());
         }
+
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, small_icon as LPARAM);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, big_icon as LPARAM);
 
         // Allow unelevated --oauth-callback and second-instance focus messages through UIPI.
         ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
@@ -1449,7 +1671,7 @@ pub fn run() -> Result<(), String> {
         // Size & center window for actual monitor DPI.
         let dpi = GetDpiForWindow(hwnd).max(96);
         let cw = scale(400, dpi);
-        let ch = scale(400, dpi);
+        let ch = scale(438, dpi);
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -1463,12 +1685,23 @@ pub fn run() -> Result<(), String> {
         let wy = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
         SetWindowPos(hwnd, null_mut(), wx, wy, ww, wh, SWP_NOZORDER);
 
+        let logo_sz = scale(28, dpi);
+        let (header_icon, own_header) = load_png_icon(ICON_PNG_64, logo_sz);
+
         let fonts = create_ui_fonts();
         let pad = scale(16, dpi);
         let inner_w = cw - pad * 2;
 
+        // Brand header geometry.
+        let logo_rect = RECT {
+            left: pad,
+            top: scale(14, dpi),
+            right: pad + logo_sz,
+            bottom: scale(14, dpi) + logo_sz,
+        };
+
         // Card geometry.
-        let card_y = scale(14, dpi);
+        let card_y = scale(52, dpi);
         let card_h = scale(126, dpi);
         let card_rect = RECT {
             left: pad,
@@ -1479,26 +1712,56 @@ pub fn run() -> Result<(), String> {
         let cpad = scale(14, dpi);
         let cx = card_rect.left + cpad;
         let c_inner_w = inner_w - cpad * 2;
-        let card_div_y = card_y + scale(58, dpi);
+        let card_div_y = card_y + scale(60, dpi);
         let dot_d = scale(10, dpi);
         let dot_rect = RECT {
             left: cx,
-            top: card_y + scale(15, dpi),
+            top: card_y + scale(19, dpi),
             right: cx + dot_d,
-            bottom: card_y + scale(15, dpi) + dot_d,
+            bottom: card_y + scale(19, dpi) + dot_d,
         };
-        let footer_div_y = scale(324, dpi);
+        let footer_div_y = scale(362, dpi);
 
         let layout = AppLayout {
             dpi,
+            logo_rect,
             card_rect,
             card_div_y,
             footer_div_y,
             dot_rect,
         };
 
-        // Inside status card.
+        // Brand header controls.
         let ver_w = scale(56, dpi);
+        let brand_x = logo_rect.right + scale(10, dpi);
+        let _hwnd_brand = make_ctrl(
+            "STATIC",
+            APP_NAME,
+            0,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_CENTERIMAGE_FLAG,
+            brand_x,
+            scale(14, dpi),
+            pad + inner_w - ver_w - brand_x,
+            logo_sz,
+            hwnd,
+            ID_BRAND_LBL,
+            fonts.brand,
+        );
+        let hwnd_version = make_ctrl(
+            "STATIC",
+            &format!("v{ver}"),
+            0,
+            WS_CHILD | WS_VISIBLE | SS_RIGHT_FLAG | SS_NOPREFIX_FLAG | SS_CENTERIMAGE_FLAG,
+            pad + inner_w - ver_w,
+            scale(14, dpi),
+            ver_w,
+            logo_sz,
+            hwnd,
+            ID_VERSION_LBL,
+            fonts.small,
+        );
+
+        // Inside status card.
         let title_x = dot_rect.right + scale(8, dpi);
         let hwnd_status_title = make_ctrl(
             "STATIC",
@@ -1506,25 +1769,12 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_ENDELLIPSIS_FLAG,
             title_x,
-            card_y + scale(9, dpi),
-            card_rect.right - cpad - ver_w - title_x,
-            scale(24, dpi),
+            card_y + scale(13, dpi),
+            card_rect.right - cpad - title_x,
+            scale(23, dpi),
             hwnd,
             ID_STATUS_TITLE,
             fonts.title,
-        );
-        let hwnd_version = make_ctrl(
-            "STATIC",
-            &format!("v{}", env!("CARGO_PKG_VERSION")),
-            0,
-            WS_CHILD | WS_VISIBLE | SS_RIGHT_FLAG | SS_NOPREFIX_FLAG,
-            card_rect.right - cpad - ver_w,
-            card_y + scale(13, dpi),
-            ver_w,
-            scale(18, dpi),
-            hwnd,
-            ID_VERSION_LBL,
-            fonts.small,
         );
         let hwnd_status = make_ctrl(
             "STATIC",
@@ -1532,7 +1782,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_ENDELLIPSIS_FLAG,
             cx,
-            card_y + scale(34, dpi),
+            card_y + scale(37, dpi),
             c_inner_w,
             scale(18, dpi),
             hwnd,
@@ -1542,7 +1792,7 @@ pub fn run() -> Result<(), String> {
 
         let ip_lbl_w = scale(62, dpi);
         let ref_w = scale(66, dpi);
-        let ip_row_y = card_y + scale(67, dpi);
+        let ip_row_y = card_y + scale(68, dpi);
         let hwnd_ip_lbl = make_ctrl(
             "STATIC",
             "Public IP",
@@ -1588,7 +1838,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_ENDELLIPSIS_FLAG,
             cx,
-            card_y + scale(97, dpi),
+            card_y + scale(98, dpi),
             c_inner_w,
             scale(18, dpi),
             hwnd,
@@ -1597,7 +1847,7 @@ pub fn run() -> Result<(), String> {
         );
 
         // Location & options.
-        let loc_y = scale(156, dpi);
+        let loc_y = scale(192, dpi);
         let loc_lbl_w = scale(64, dpi);
         let _loc_lbl = make_ctrl(
             "STATIC",
@@ -1637,7 +1887,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
             pad,
-            scale(192, dpi),
+            scale(228, dpi),
             inner_w,
             scale(22, dpi),
             hwnd,
@@ -1650,7 +1900,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
             pad,
-            scale(216, dpi),
+            scale(252, dpi),
             inner_w,
             scale(22, dpi),
             hwnd,
@@ -1663,7 +1913,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
             pad,
-            scale(240, dpi),
+            scale(276, dpi),
             inner_w,
             scale(22, dpi),
             hwnd,
@@ -1675,14 +1925,14 @@ pub fn run() -> Result<(), String> {
             "BUTTON",
             "Connect",
             0,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_DEFPUSHBUTTON as u32),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_OWNERDRAW as u32),
             pad,
-            scale(274, dpi),
+            scale(310, dpi),
             inner_w,
-            scale(36, dpi),
+            scale(38, dpi),
             hwnd,
             ID_BTN_CONNECT,
-            fonts.regular,
+            fonts.btn,
         );
 
         // Footer account row.
@@ -1692,7 +1942,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG,
             pad,
-            scale(334, dpi),
+            scale(372, dpi),
             inner_w,
             scale(18, dpi),
             hwnd,
@@ -1701,7 +1951,7 @@ pub fn run() -> Result<(), String> {
         );
         let gap = scale(8, dpi);
         let btn_w = (inner_w - gap * 2) / 3;
-        let row_y = scale(356, dpi);
+        let row_y = scale(394, dpi);
         let hwnd_oauth = make_ctrl(
             "BUTTON",
             "OAuth Login",
@@ -1763,13 +2013,22 @@ pub fn run() -> Result<(), String> {
             tunnel: None,
             pending_oauth: None,
             layout,
+            icons: AppIcons {
+                small: small_icon,
+                big: big_icon,
+                header: header_icon,
+                own_small,
+                own_big,
+                own_header,
+            },
             custom_fonts: fonts.owned,
             font: fonts.regular,
+            font_btn: fonts.btn,
             brush_bg,
             brush_card,
             hwnd,
-            hwnd_status_title,
             hwnd_version,
+            hwnd_status_title,
             hwnd_status,
             hwnd_ip_lbl,
             hwnd_ip,
@@ -1788,7 +2047,12 @@ pub fn run() -> Result<(), String> {
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
-        set_tray_tip(hwnd, NIM_ADD, "nordlite \u{2014} Disconnected");
+        set_tray_tip(
+            hwnd,
+            small_icon,
+            NIM_ADD,
+            &format!("{APP_NAME} \u{2014} Disconnected"),
+        );
         refresh_ui(&*state_ptr);
         ShowWindow(hwnd, SW_SHOW);
 

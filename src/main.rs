@@ -26,7 +26,7 @@ fn show_error(msg: &str) {
     use core::ptr::null_mut;
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
     let text: Vec<u16> = msg.encode_utf16().chain(core::iter::once(0)).collect();
-    let title: Vec<u16> = "nordlite".encode_utf16().chain(core::iter::once(0)).collect();
+    let title: Vec<u16> = "Just a Nord Client".encode_utf16().chain(core::iter::once(0)).collect();
     unsafe {
         MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
     }
@@ -55,7 +55,7 @@ fn main() {
         return;
     }
 
-    let mutex_name: Vec<u16> = "Local\\nordlite_gui_instance"
+    let mutex_name: Vec<u16> = "Local\\just_a_nord_client_gui_instance"
         .encode_utf16()
         .chain(core::iter::once(0))
         .collect();

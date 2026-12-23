@@ -31,7 +31,7 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-pub const ADAPTER_NAME: &str = "nordlite";
+pub const ADAPTER_NAME: &str = "JustANordClient";
 pub const CLIENT_IPV4: Ipv4Addr = Ipv4Addr::new(10, 5, 0, 2);
 pub const NORD_DNS: &str = "103.86.96.100,103.86.99.100";
 pub const WIREGUARD_PORT: u16 = 51820;
@@ -155,13 +155,13 @@ fn driver_log_targets() -> Vec<std::path::PathBuf> {
     if let Ok(base) = std::env::var("LOCALAPPDATA") {
         out.push(
             std::path::Path::new(&base)
-                .join("nordlite")
+                .join("Just a Nord Client")
                 .join("driver.log"),
         );
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            out.push(dir.join("nordlite-driver.log"));
+            out.push(dir.join("driver.log"));
         }
     }
     out
@@ -211,7 +211,7 @@ impl WgDll {
         let module = unsafe { LoadLibraryW(dll_name.as_ptr()) };
         if module.is_null() {
             return Err(
-                "Failed to load wireguard.dll. Place wireguard.dll next to nordlite.exe."
+                "Failed to load wireguard.dll. Place wireguard.dll next to Just a Nord Client.exe."
                     .to_string(),
             );
         }
@@ -423,7 +423,7 @@ impl ActiveTunnel {
         driver_log_line(
             "app",
             &format!(
-                "logger attached, nordlite {} -> {} ({}) port {}",
+                "logger attached, Just a Nord Client v{} -> {} ({}) port {}",
                 env!("CARGO_PKG_VERSION"),
                 server.hostname,
                 server_ip,

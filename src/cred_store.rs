@@ -6,8 +6,8 @@ use windows_sys::Win32::Security::Credentials::{
     CRED_TYPE_GENERIC,
 };
 
-pub const TARGET_TOKEN: &str = "nordlite/api_token";
-pub const TARGET_PRIVATE_KEY: &str = "nordlite/nordlynx_private_key";
+pub const TARGET_TOKEN: &str = "just-a-nord-client/api_token";
+pub const TARGET_PRIVATE_KEY: &str = "just-a-nord-client/nordlynx_private_key";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
@@ -15,7 +15,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 pub fn save(target: &str, secret: &str) -> Result<(), String> {
     let mut target_w = wide(target);
-    let mut user_w = wide("nordlite");
+    let mut user_w = wide("Just a Nord Client");
     let bytes = secret.as_bytes();
 
     let cred = CREDENTIALW {

@@ -10,7 +10,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_COPYDATA};
 
-pub const MAIN_WND_CLASS: &str = "NordLiteMainWindow";
+pub const MAIN_WND_CLASS: &str = "JustANordClientMainWindow";
 pub const COPYDATA_OAUTH_MAGIC: usize = 0x4E4F_5244;
 
 const SUBKEY: &str = "Software\\Classes\\nordvpn";
@@ -99,7 +99,7 @@ pub fn forward_callback_to_running_gui(url: &str) -> Result<(), String> {
     let class_w = wide(MAIN_WND_CLASS);
     let hwnd = unsafe { FindWindowW(class_w.as_ptr(), null()) };
     if hwnd.is_null() {
-        return Err("nordlite window is not running".to_string());
+        return Err("Just a Nord Client window is not running".to_string());
     }
     let bytes = url.trim().as_bytes();
     let cds = COPYDATASTRUCT {

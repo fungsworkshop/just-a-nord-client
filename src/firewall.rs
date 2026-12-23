@@ -24,7 +24,7 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
 use windows_sys::Win32::Networking::WinSock::IPPROTO_UDP;
 use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
-const NORDLITE_SUBLAYER_GUID: GUID = GUID::from_u128(0x8e5c71a4_2d9b_4f3c_91b7_6a40e5c2d81f);
+const JANC_SUBLAYER_GUID: GUID = GUID::from_u128(0x8e5c71a4_2d9b_4f3c_91b7_6a40e5c2d81f);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
@@ -63,7 +63,7 @@ fn add_filter(
         description: null_mut(),
     };
     filter.layerKey = layer;
-    filter.subLayerKey = NORDLITE_SUBLAYER_GUID;
+    filter.subLayerKey = JANC_SUBLAYER_GUID;
     filter.weight = FWP_VALUE0 {
         r#type: FWP_UINT8,
         Anonymous: unsafe {
@@ -163,7 +163,7 @@ fn cond_v6_mask(mask_ptr: *mut FWP_V6_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
 
 impl WfpKillSwitch {
     pub fn enable(adapter_luid: u64, server_ip: Ipv4Addr, wg_port: u16) -> Result<Self, String> {
-        let mut session_name = wide("nordlite WFP Kill Switch");
+        let mut session_name = wide("Just a Nord Client WFP Kill Switch");
         let mut session: FWPM_SESSION0 = unsafe { zeroed() };
         session.displayData = FWPM_DISPLAY_DATA0 {
             name: session_name.as_mut_ptr(),
@@ -182,9 +182,9 @@ impl WfpKillSwitch {
         // Wrap immediately so any subsequent error automatically closes the dynamic session.
         let ks = Self { engine };
 
-        let mut sublayer_name = wide("nordlite Kill Switch");
+        let mut sublayer_name = wide("Just a Nord Client Kill Switch");
         let mut sublayer: FWPM_SUBLAYER0 = unsafe { zeroed() };
-        sublayer.subLayerKey = NORDLITE_SUBLAYER_GUID;
+        sublayer.subLayerKey = JANC_SUBLAYER_GUID;
         sublayer.displayData = FWPM_DISPLAY_DATA0 {
             name: sublayer_name.as_mut_ptr(),
             description: null_mut(),
@@ -204,7 +204,7 @@ impl WfpKillSwitch {
         add_filter(
             ks.engine,
             FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            "nordlite permit v4 loopback",
+            "Just a Nord Client permit v4 loopback",
             15,
             true,
             &mut loopback_cond,
@@ -212,7 +212,7 @@ impl WfpKillSwitch {
         add_filter(
             ks.engine,
             FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            "nordlite permit v6 loopback",
+            "Just a Nord Client permit v6 loopback",
             15,
             true,
             &mut loopback_cond,
@@ -224,7 +224,7 @@ impl WfpKillSwitch {
         add_filter(
             ks.engine,
             FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            "nordlite permit v4 tunnel",
+            "Just a Nord Client permit v4 tunnel",
             15,
             true,
             &mut tunnel_cond,
@@ -232,7 +232,7 @@ impl WfpKillSwitch {
         add_filter(
             ks.engine,
             FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            "nordlite permit v6 tunnel",
+            "Just a Nord Client permit v6 tunnel",
             15,
             true,
             &mut tunnel_cond,
@@ -243,7 +243,7 @@ impl WfpKillSwitch {
         add_filter(
             ks.engine,
             FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            "nordlite block v4 dns leak",
+            "Just a Nord Client block v4 dns leak",
             14,
             false,
             &mut dns_cond,
@@ -251,7 +251,7 @@ impl WfpKillSwitch {
         add_filter(
             ks.engine,
             FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            "nordlite block v6 dns leak",
+            "Just a Nord Client block v6 dns leak",
             14,
             false,
             &mut dns_cond,
@@ -270,7 +270,7 @@ impl WfpKillSwitch {
         add_filter(
             ks.engine,
             FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            "nordlite permit vpn endpoint",
+            "Just a Nord Client permit vpn endpoint",
             10,
             true,
             &mut server_cond,
@@ -285,7 +285,7 @@ impl WfpKillSwitch {
         add_filter(
             ks.engine,
             FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            "nordlite permit dhcp",
+            "Just a Nord Client permit dhcp",
             10,
             true,
             &mut dhcp_cond,
@@ -293,10 +293,10 @@ impl WfpKillSwitch {
 
         // Weight 10: Permit private LAN IPv4 subnets (host byte order)
         let lan_ranges: &[(&str, u32, u32)] = &[
-            ("nordlite permit lan 10/8", 0x0A00_0000, 0xFF00_0000),
-            ("nordlite permit lan 172.16/12", 0xAC10_0000, 0xFFF0_0000),
-            ("nordlite permit lan 192.168/16", 0xC0A8_0000, 0xFFFF_0000),
-            ("nordlite permit link-local 169.254/16", 0xA9FE_0000, 0xFFFF_0000),
+            ("Just a Nord Client permit lan 10/8", 0x0A00_0000, 0xFF00_0000),
+            ("Just a Nord Client permit lan 172.16/12", 0xAC10_0000, 0xFFF0_0000),
+            ("Just a Nord Client permit lan 192.168/16", 0xC0A8_0000, 0xFFFF_0000),
+            ("Just a Nord Client permit link-local 169.254/16", 0xA9FE_0000, 0xFFFF_0000),
         ];
         for &(label, addr, mask) in lan_ranges {
             let mut m = FWP_V4_ADDR_AND_MASK { addr, mask };
@@ -320,7 +320,7 @@ impl WfpKillSwitch {
         add_filter(
             ks.engine,
             FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            "nordlite permit v6 link-local",
+            "Just a Nord Client permit v6 link-local",
             10,
             true,
             &mut fe80_cond,
@@ -330,7 +330,7 @@ impl WfpKillSwitch {
         add_filter(
             ks.engine,
             FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            "nordlite block all v4",
+            "Just a Nord Client block all v4",
             1,
             false,
             &mut [],
@@ -338,7 +338,7 @@ impl WfpKillSwitch {
         add_filter(
             ks.engine,
             FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            "nordlite block all v6",
+            "Just a Nord Client block all v6",
             1,
             false,
             &mut [],
