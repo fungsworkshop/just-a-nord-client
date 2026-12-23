@@ -34,13 +34,13 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx,
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-    DispatchMessageW, DrawIconEx, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsWindowVisible, KillTimer,
     LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     SystemParametersInfoW, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
     BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
-    CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW, DI_NORMAL,
+    CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW,
     ES_AUTOHSCROLL, ES_LEFT, ES_PASSWORD, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDCANCEL,
     IDC_ARROW, IDI_SHIELD, IDOK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
     MSG, MSGFLT_ALLOW, NONCLIENTMETRICSW, SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN,
@@ -72,9 +72,7 @@ const APP_NAME: &str = "Just a Nord Client";
 
 const ICON_PNG_16: &[u8] = include_bytes!("../resources/icon_16.png");
 const ICON_PNG_32: &[u8] = include_bytes!("../resources/icon_32.png");
-const ICON_PNG_64: &[u8] = include_bytes!("../resources/icon_64.png");
 
-const ID_BRAND_LBL: usize = 8;
 const ID_STATUS_TITLE: usize = 9;
 const ID_STATUS_LBL: usize = 10;
 const ID_STATS_LBL: usize = 11;
@@ -118,8 +116,6 @@ const CLR_BORDER: u32 = rgb(220, 225, 234);
 const CLR_DIVIDER: u32 = rgb(235, 239, 245);
 const CLR_TEXT: u32 = rgb(20, 24, 33);
 const CLR_MUTED: u32 = rgb(94, 104, 120);
-const CLR_BTN_SEC: u32 = rgb(230, 234, 242);
-const CLR_BTN_SEC_PRESSED: u32 = rgb(212, 219, 232);
 const CLR_BTN_DISABLED: u32 = rgb(206, 214, 226);
 const CLR_TEXT_DISABLED: u32 = rgb(120, 130, 145);
 
@@ -164,15 +160,12 @@ struct IpResult {
 struct AppIcons {
     small: HICON,
     big: HICON,
-    header: HICON,
     own_small: bool,
     own_big: bool,
-    own_header: bool,
 }
 
 struct AppLayout {
     dpi: u32,
-    logo_rect: RECT,
     card_rect: RECT,
     card_div_y: i32,
     footer_div_y: i32,
@@ -202,6 +195,11 @@ struct AppState {
     font_btn: HGDIOBJ,
     brush_bg: HBRUSH,
     brush_card: HBRUSH,
+    footer_pad: i32,
+    footer_row_y: i32,
+    footer_btn_w: i32,
+    footer_gap: i32,
+    footer_btn_h: i32,
     hwnd: HWND,
     hwnd_version: HWND,
     hwnd_status_title: HWND,
@@ -380,6 +378,44 @@ fn refresh_ui(st: &AppState) {
     );
 
     unsafe {
+        // Hide sign-in actions once signed in; show only Sign out.
+        if st.signed_in {
+            ShowWindow(st.hwnd_oauth, SW_HIDE);
+            ShowWindow(st.hwnd_token, SW_HIDE);
+            SetWindowPos(
+                st.hwnd_logout,
+                null_mut(),
+                st.footer_pad,
+                st.footer_row_y,
+                scale(130, st.layout.dpi),
+                st.footer_btn_h,
+                SWP_NOZORDER,
+            );
+            ShowWindow(st.hwnd_logout, SW_SHOW);
+        } else {
+            ShowWindow(st.hwnd_logout, SW_HIDE);
+            SetWindowPos(
+                st.hwnd_oauth,
+                null_mut(),
+                st.footer_pad,
+                st.footer_row_y,
+                st.footer_btn_w,
+                st.footer_btn_h,
+                SWP_NOZORDER,
+            );
+            SetWindowPos(
+                st.hwnd_token,
+                null_mut(),
+                st.footer_pad + st.footer_btn_w + st.footer_gap,
+                st.footer_row_y,
+                st.footer_btn_w,
+                st.footer_btn_h,
+                SWP_NOZORDER,
+            );
+            ShowWindow(st.hwnd_oauth, SW_SHOW);
+            ShowWindow(st.hwnd_token, SW_SHOW);
+        }
+
         EnableWindow(st.hwnd_ip_refresh, i32::from(!st.ip_checking));
         EnableWindow(
             st.hwnd_profile,
@@ -967,18 +1003,13 @@ unsafe fn draw_connect_button(dis: &DRAWITEMSTRUCT, st: &AppState) {
     let disabled = (dis.itemState & ODS_DISABLED) != 0;
     let pressed = (dis.itemState & ODS_SELECTED) != 0;
     let focused = (dis.itemState & ODS_FOCUS) != 0;
-    let is_primary = !st.connecting && st.tunnel.is_none();
-
     FillRect(hdc, &rc, st.brush_bg);
 
     let (bg_color, fg_color, border_color) = if disabled {
         (CLR_BTN_DISABLED, CLR_TEXT_DISABLED, CLR_BTN_DISABLED)
-    } else if is_primary {
+    } else {
         let bg = if pressed { CLR_BRAND_PRESSED } else { CLR_BRAND };
         (bg, CLR_WHITE, bg)
-    } else {
-        let bg = if pressed { CLR_BTN_SEC_PRESSED } else { CLR_BTN_SEC };
-        (bg, CLR_TEXT, CLR_BORDER)
     };
 
     let pen = CreatePen(PS_SOLID as i32, 1, border_color);
@@ -1036,20 +1067,6 @@ unsafe fn paint_main_window(hwnd: HWND, st: &AppState) {
     FillRect(hdc, &ps.rcPaint, st.brush_bg);
 
     let dpi = st.layout.dpi;
-
-    // Header brand logo.
-    let lr = st.layout.logo_rect;
-    DrawIconEx(
-        hdc,
-        lr.left,
-        lr.top,
-        st.icons.header,
-        lr.right - lr.left,
-        lr.bottom - lr.top,
-        0,
-        null_mut(),
-        DI_NORMAL,
-    );
 
     // Rounded white status card with crisp 1px border.
     let c = st.layout.card_rect;
@@ -1494,9 +1511,6 @@ unsafe extern "system" fn wnd_proc(
                     oauth_cb::unregister_handler();
                 }
                 st.tunnel = None;
-                if st.icons.own_header {
-                    DestroyIcon(st.icons.header);
-                }
                 if st.icons.own_big {
                     DestroyIcon(st.icons.big);
                 }
@@ -1524,7 +1538,6 @@ unsafe extern "system" fn wnd_proc(
 
 struct UiFonts {
     regular: HGDIOBJ,
-    brand: HGDIOBJ,
     title: HGDIOBJ,
     ip: HGDIOBJ,
     btn: HGDIOBJ,
@@ -1542,22 +1555,11 @@ unsafe fn create_ui_fonts() -> UiFonts {
         0,
     ) != 0
     {
-        let mut owned = Vec::with_capacity(6);
+        let mut owned = Vec::with_capacity(5);
         let base_lf = ncm.lfMessageFont;
         let regular = CreateFontIndirectW(&base_lf);
         if !regular.is_null() {
             owned.push(regular);
-
-            let mut brand_lf = base_lf;
-            brand_lf.lfHeight = ((base_lf.lfHeight as f32) * 1.32).round() as i32;
-            brand_lf.lfWeight = FW_SEMIBOLD as i32;
-            let brand = CreateFontIndirectW(&brand_lf);
-            let brand_h = if !brand.is_null() {
-                owned.push(brand);
-                brand
-            } else {
-                regular
-            };
 
             let mut title_lf = base_lf;
             title_lf.lfHeight = ((base_lf.lfHeight as f32) * 1.18).round() as i32;
@@ -1604,7 +1606,6 @@ unsafe fn create_ui_fonts() -> UiFonts {
 
             return UiFonts {
                 regular,
-                brand: brand_h,
                 title: title_h,
                 ip: ip_h,
                 btn: btn_h,
@@ -1616,7 +1617,6 @@ unsafe fn create_ui_fonts() -> UiFonts {
     let fallback = GetStockObject(DEFAULT_GUI_FONT);
     UiFonts {
         regular: fallback,
-        brand: fallback,
         title: fallback,
         ip: fallback,
         btn: fallback,
@@ -1668,12 +1668,12 @@ pub fn run() -> Result<(), String> {
         let hwnd = CreateWindowExW(
             0,
             cls_w.as_ptr(),
-            wide(&format!("{APP_NAME} v{ver}")).as_ptr(),
+            wide(APP_NAME).as_ptr(),
             style,
             200,
             200,
             424,
-            456,
+            424,
             null_mut(),
             null_mut(),
             hinst,
@@ -1701,7 +1701,7 @@ pub fn run() -> Result<(), String> {
         // Size & center window for actual monitor DPI.
         let dpi = GetDpiForWindow(hwnd).max(96);
         let cw = scale(424, dpi);
-        let ch = scale(456, dpi);
+        let ch = scale(424, dpi);
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -1715,23 +1715,12 @@ pub fn run() -> Result<(), String> {
         let wy = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
         SetWindowPos(hwnd, null_mut(), wx, wy, ww, wh, SWP_NOZORDER);
 
-        let logo_sz = scale(28, dpi);
-        let (header_icon, own_header) = load_png_icon(ICON_PNG_64, logo_sz);
-
         let fonts = create_ui_fonts();
         let pad = scale(16, dpi);
         let inner_w = cw - pad * 2;
 
-        // Brand header geometry.
-        let logo_rect = RECT {
-            left: pad,
-            top: scale(14, dpi),
-            right: pad + logo_sz,
-            bottom: scale(14, dpi) + logo_sz,
-        };
-
         // Card geometry.
-        let card_y = scale(52, dpi);
+        let card_y = scale(14, dpi);
         let card_h = scale(144, dpi);
         let card_rect = RECT {
             left: pad,
@@ -1750,42 +1739,27 @@ pub fn run() -> Result<(), String> {
             right: cx + dot_d,
             bottom: card_y + scale(19, dpi) + dot_d,
         };
-        let footer_div_y = scale(380, dpi);
+        let footer_div_y = scale(346, dpi);
 
         let layout = AppLayout {
             dpi,
-            logo_rect,
-            card_rect,
+                    card_rect,
             card_div_y,
             footer_div_y,
             dot_rect,
         };
 
-        // Brand header controls.
+        // Version label lives once in the footer row (no duplicate brand header).
         let ver_w = scale(56, dpi);
-        let brand_x = logo_rect.right + scale(10, dpi);
-        let _hwnd_brand = make_ctrl(
-            "STATIC",
-            APP_NAME,
-            0,
-            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_CENTERIMAGE_FLAG,
-            brand_x,
-            scale(14, dpi),
-            pad + inner_w - ver_w - brand_x,
-            logo_sz,
-            hwnd,
-            ID_BRAND_LBL,
-            fonts.brand,
-        );
         let hwnd_version = make_ctrl(
             "STATIC",
             &format!("v{ver}"),
             0,
-            WS_CHILD | WS_VISIBLE | SS_RIGHT_FLAG | SS_NOPREFIX_FLAG | SS_CENTERIMAGE_FLAG,
+            WS_CHILD | WS_VISIBLE | SS_RIGHT_FLAG | SS_NOPREFIX_FLAG,
             pad + inner_w - ver_w,
-            scale(14, dpi),
+            scale(356, dpi),
             ver_w,
-            logo_sz,
+            scale(18, dpi),
             hwnd,
             ID_VERSION_LBL,
             fonts.small,
@@ -1904,7 +1878,7 @@ pub fn run() -> Result<(), String> {
         );
 
         // Location & options.
-        let loc_y = scale(210, dpi);
+        let loc_y = scale(176, dpi);
         let loc_lbl_w = scale(64, dpi);
         let _loc_lbl = make_ctrl(
             "STATIC",
@@ -1944,7 +1918,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
             pad,
-            scale(246, dpi),
+            scale(212, dpi),
             inner_w,
             scale(22, dpi),
             hwnd,
@@ -1957,7 +1931,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
             pad,
-            scale(270, dpi),
+            scale(236, dpi),
             inner_w,
             scale(22, dpi),
             hwnd,
@@ -1970,7 +1944,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
             pad,
-            scale(294, dpi),
+            scale(260, dpi),
             inner_w,
             scale(22, dpi),
             hwnd,
@@ -1984,7 +1958,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_OWNERDRAW as u32),
             pad,
-            scale(328, dpi),
+            scale(294, dpi),
             inner_w,
             scale(38, dpi),
             hwnd,
@@ -1999,7 +1973,7 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG,
             pad,
-            scale(390, dpi),
+            scale(356, dpi),
             inner_w,
             scale(18, dpi),
             hwnd,
@@ -2008,7 +1982,7 @@ pub fn run() -> Result<(), String> {
         );
         let gap = scale(8, dpi);
         let btn_w = (inner_w - gap * 2) / 3;
-        let row_y = scale(412, dpi);
+        let row_y = scale(380, dpi);
         let hwnd_oauth = make_ctrl(
             "BUTTON",
             "OAuth Login",
@@ -2037,7 +2011,7 @@ pub fn run() -> Result<(), String> {
         );
         let hwnd_logout = make_ctrl(
             "BUTTON",
-            "Logout",
+            "Sign out",
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32),
             pad + (btn_w + gap) * 2,
@@ -2074,16 +2048,19 @@ pub fn run() -> Result<(), String> {
             icons: AppIcons {
                 small: small_icon,
                 big: big_icon,
-                header: header_icon,
                 own_small,
                 own_big,
-                own_header,
             },
             custom_fonts: fonts.owned,
             font: fonts.regular,
             font_btn: fonts.btn,
             brush_bg,
             brush_card,
+            footer_pad: pad,
+            footer_row_y: row_y,
+            footer_btn_w: btn_w,
+            footer_gap: gap,
+            footer_btn_h: scale(28, dpi),
             hwnd,
             hwnd_version,
             hwnd_status_title,
