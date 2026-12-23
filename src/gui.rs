@@ -1268,7 +1268,7 @@ unsafe extern "system" fn wnd_proc(
                             if place.is_empty() {
                                 info.ip
                             } else {
-                                format!("{}  ({})", info.ip, place)
+                                format!("{} ({})", info.ip, place)
                             }
                         }
                         Err(_) => "Unavailable".to_string(),
@@ -1561,7 +1561,7 @@ unsafe fn create_ui_fonts() -> UiFonts {
             };
 
             let mut ip_lf = base_lf;
-            ip_lf.lfHeight = ((base_lf.lfHeight as f32) * 1.12).round() as i32;
+            ip_lf.lfHeight = ((base_lf.lfHeight as f32) * 1.02).round() as i32;
             ip_lf.lfWeight = FW_SEMIBOLD as i32;
             let ip = CreateFontIndirectW(&ip_lf);
             let ip_h = if !ip.is_null() {
@@ -1662,7 +1662,7 @@ pub fn run() -> Result<(), String> {
             style,
             200,
             200,
-            400,
+            424,
             438,
             null_mut(),
             null_mut(),
@@ -1690,7 +1690,7 @@ pub fn run() -> Result<(), String> {
 
         // Size & center window for actual monitor DPI.
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let cw = scale(400, dpi);
+        let cw = scale(424, dpi);
         let ch = scale(438, dpi);
         let mut rect = RECT {
             left: 0,
@@ -1811,7 +1811,7 @@ pub fn run() -> Result<(), String> {
         );
 
         let ip_lbl_w = scale(62, dpi);
-        let ref_w = scale(66, dpi);
+        let ref_w = scale(58, dpi);
         let ip_row_y = card_y + scale(68, dpi);
         let hwnd_ip_lbl = make_ctrl(
             "STATIC",
@@ -1833,7 +1833,7 @@ pub fn run() -> Result<(), String> {
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_CENTERIMAGE_FLAG | SS_ENDELLIPSIS_FLAG,
             cx + ip_lbl_w + scale(2, dpi),
             ip_row_y,
-            c_inner_w - ip_lbl_w - ref_w - scale(10, dpi),
+            c_inner_w - ip_lbl_w - ref_w - scale(6, dpi),
             scale(24, dpi),
             hwnd,
             ID_IP_VAL,
