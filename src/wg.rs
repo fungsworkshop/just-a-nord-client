@@ -20,12 +20,15 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, GetBestRoute, GetIfEntry2,
     GetIpInterfaceEntry, MIB_IF_ROW2,
     InitializeIpForwardEntry, InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry,
-    SetInterfaceDnsSettings, SetIpInterfaceEntry, DNS_INTERFACE_SETTINGS,
+    SetInterfaceDnsSettings, DNS_INTERFACE_SETTINGS,
     DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_NAMESERVER, MIB_IPFORWARDROW, MIB_IPFORWARD_ROW2,
     MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-use windows_sys::Win32::Networking::WinSock::{AF_INET, IN_ADDR, SOCKADDR_IN, SOCKADDR_INET};
+use windows_sys::Win32::Networking::WinSock::{
+    IpDadStatePreferred, IpPrefixOriginManual, IpSuffixOriginManual, AF_INET, IN_ADDR, SOCKADDR_IN,
+    SOCKADDR_INET,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 pub const ADAPTER_NAME: &str = "nordlite";
@@ -459,66 +462,10 @@ impl ActiveTunnel {
             (tunnel.dll.get_adapter_luid)(tunnel.adapter, &mut luid);
         }
 
-        // 1. Assign tunnel IPv4 address 10.5.0.2/32.
-        let mut addr_row: MIB_UNICASTIPADDRESS_ROW = unsafe { zeroed() };
-        unsafe {
-            InitializeUnicastIpAddressEntry(&mut addr_row);
-        }
-        addr_row.InterfaceLuid = luid;
-        addr_row.Address = make_sockaddr_v4(CLIENT_IPV4, 0);
-        addr_row.OnLinkPrefixLength = 32;
-        addr_row.DadState = 4; // IpDadStatePreferred
-        let status = unsafe { CreateUnicastIpAddressEntry(&addr_row) };
-        if status != 0 && status != ERROR_OBJECT_ALREADY_EXISTS {
-            return Err(format!("CreateUnicastIpAddressEntry failed (error {status})"));
-        }
-
-        // 2. Set IPv4 interface metric=1 and MTU=1420 (retry briefly while NDIS binds).
-        let mut iface_row: MIB_IPINTERFACE_ROW = unsafe { zeroed() };
-        unsafe {
-            InitializeIpInterfaceEntry(&mut iface_row);
-        }
-        iface_row.Family = AF_INET;
-        iface_row.InterfaceLuid = luid;
-        let mut got_iface = false;
-        for _ in 0..10 {
-            if unsafe { GetIpInterfaceEntry(&mut iface_row) } == 0 {
-                got_iface = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if got_iface {
-            iface_row.SitePrefixLength = 0; // Required for IPv4 SetIpInterfaceEntry.
-            iface_row.UseAutomaticMetric = 0;
-            iface_row.Metric = 1;
-            iface_row.NlMtu = 1420;
-            let st = unsafe { SetIpInterfaceEntry(&mut iface_row) };
-            driver_log_line(
-                "app",
-                &format!(
-                    "interface metric=1 mtu=1420 -> SetIpInterfaceEntry status={st}, mtu now={}",
-                    iface_row.NlMtu
-                ),
-            );
-        } else {
-            driver_log_line("app", "GetIpInterfaceEntry failed for tunnel adapter");
-        }
-
-        // 3. Configure NordVPN DNS servers natively on the adapter GUID.
-        let mut guid: GUID = unsafe { zeroed() };
-        if unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) } == 0 {
-            let mut dns_w = wide(NORD_DNS);
-            let mut dns_settings: DNS_INTERFACE_SETTINGS = unsafe { zeroed() };
-            dns_settings.Version = DNS_INTERFACE_SETTINGS_VERSION1;
-            dns_settings.Flags = DNS_SETTING_NAMESERVER as u64;
-            dns_settings.NameServer = dns_w.as_mut_ptr();
-            let st = unsafe { SetInterfaceDnsSettings(guid, &dns_settings) };
-            driver_log_line("app", &format!("SetInterfaceDnsSettings status={st}"));
-        } else {
-            driver_log_line("app", "ConvertInterfaceLuidToGuid failed for tunnel adapter");
-        }
-
+        // NOTE: address / DNS / routes are configured AFTER the adapter is up (same order as
+        // the working CLI build). Assigning the IPv4 address while the adapter is still down
+        // leaves it in a state where Windows cannot send through the interface
+        // ("General failure" on ping, SEND reports NDIS_STATUS_MEDIA_DISCONNECTED).
         // 4. Configure WireGuard interface & peer.
         let cfg = SinglePeerConfig {
             iface: WireGuardInterface {
@@ -568,15 +515,53 @@ impl ActiveTunnel {
             ));
         }
 
+        // 4b. Assign tunnel IPv4 address 10.5.0.2/32 (after the adapter is up).
+        let mut addr_row: MIB_UNICASTIPADDRESS_ROW = unsafe { zeroed() };
+        unsafe {
+            InitializeUnicastIpAddressEntry(&mut addr_row);
+        }
+        addr_row.InterfaceLuid = luid;
+        addr_row.Address = make_sockaddr_v4(CLIENT_IPV4, 0);
+        addr_row.OnLinkPrefixLength = 32;
+        addr_row.PrefixOrigin = IpPrefixOriginManual;
+        addr_row.SuffixOrigin = IpSuffixOriginManual;
+        addr_row.ValidLifetime = u32::MAX;
+        addr_row.PreferredLifetime = u32::MAX;
+        addr_row.DadState = IpDadStatePreferred;
+        let status = unsafe { CreateUnicastIpAddressEntry(&addr_row) };
+        driver_log_line(
+            "app",
+            &format!("CreateUnicastIpAddressEntry(10.5.0.2/32) status={status}"),
+        );
+        if status != 0 && status != ERROR_OBJECT_ALREADY_EXISTS {
+            return Err(format!("CreateUnicastIpAddressEntry failed (error {status})"));
+        }
+
+        // 4c. Configure NordVPN DNS servers natively on the adapter GUID.
+        let mut guid: GUID = unsafe { zeroed() };
+        if unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) } == 0 {
+            let mut dns_w = wide(NORD_DNS);
+            let mut dns_settings: DNS_INTERFACE_SETTINGS = unsafe { zeroed() };
+            dns_settings.Version = DNS_INTERFACE_SETTINGS_VERSION1;
+            dns_settings.Flags = DNS_SETTING_NAMESERVER as u64;
+            dns_settings.NameServer = dns_w.as_mut_ptr();
+            let st = unsafe { SetInterfaceDnsSettings(guid, &dns_settings) };
+            driver_log_line("app", &format!("SetInterfaceDnsSettings status={st}"));
+        } else {
+            driver_log_line("app", "ConvertInterfaceLuidToGuid failed for tunnel adapter");
+        }
+
         // 5. Install endpoint bypass route + split default routes (0.0.0.0/1 & 128.0.0.0/1).
         if let Some(row) = add_route_v4(orig_luid, server_ip, 32, orig_nh, 0)? {
             tunnel.routes.push(row);
         }
-        let zero_nh = make_sockaddr_v4(Ipv4Addr::UNSPECIFIED, 0);
-        if let Some(row) = add_route_v4(luid, Ipv4Addr::new(0, 0, 0, 0), 1, zero_nh, 0)? {
+        // Next hop = our own tunnel address, exactly what `route add 0.0.0.0 MASK 128.0.0.0 10.5.0.2`
+        // produces in the working CLI build.
+        let tunnel_nh = make_sockaddr_v4(CLIENT_IPV4, 0);
+        if let Some(row) = add_route_v4(luid, Ipv4Addr::new(0, 0, 0, 0), 1, tunnel_nh, 0)? {
             tunnel.routes.push(row);
         }
-        if let Some(row) = add_route_v4(luid, Ipv4Addr::new(128, 0, 0, 0), 1, zero_nh, 0)? {
+        if let Some(row) = add_route_v4(luid, Ipv4Addr::new(128, 0, 0, 0), 1, tunnel_nh, 0)? {
             tunnel.routes.push(row);
         }
 
