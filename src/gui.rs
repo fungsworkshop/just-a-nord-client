@@ -5,15 +5,17 @@ use crate::nord_api::{self, OAuthSession};
 use crate::oauth_cb::{self, COPYDATA_OAUTH_MAGIC, MAIN_WND_CLASS};
 use crate::settings::{self, Settings};
 use crate::wg::ActiveTunnel;
-use crate::winhttp::WinHttpClient;
+use crate::winhttp::{self, WinHttpClient};
 use core::mem::{size_of, zeroed};
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetStockObject, GetSysColorBrush, SetBkMode, COLOR_BTNFACE,
-    DEFAULT_GUI_FONT, HBRUSH, HDC, HGDIOBJ, TRANSPARENT,
+    BeginPaint, CreateFontIndirectW, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint,
+    FillRect, GetStockObject, GetSysColorBrush, InvalidateRect, LineTo, MoveToEx, RoundRect,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, COLOR_BTNFACE, DEFAULT_GUI_FONT,
+    FW_SEMIBOLD, HBRUSH, HDC, HGDIOBJ, NULL_PEN, OPAQUE, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,17 +32,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW,
     IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
-    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_LEFT, ES_PASSWORD, GWLP_USERDATA, IDCANCEL,
-    IDC_ARROW, IDI_SHIELD, IDOK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    MSGFLT_ALLOW, NONCLIENTMETRICSW, SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN,
-    SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
+    CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW,
+    ES_AUTOHSCROLL, ES_LEFT, ES_PASSWORD, GWLP_USERDATA, IDCANCEL, IDC_ARROW, IDI_SHIELD, IDOK,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW,
+    NONCLIENTMETRICSW, SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN, SPI_GETNONCLIENTMETRICS,
+    SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_PAINT, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 pub const WM_SHOW_EXISTING: u32 = WM_APP + 10;
@@ -49,10 +53,17 @@ const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_CONNECT_DONE: u32 = WM_APP + 2;
 const WM_OAUTH_READY: u32 = WM_APP + 3;
 const WM_LOGIN_DONE: u32 = WM_APP + 4;
+const WM_IP_DONE: u32 = WM_APP + 5;
 
 const TIMER_STATS_ID: usize = 1;
 const TIMER_STATS_MS: u32 = 2000;
 
+const SS_RIGHT_FLAG: u32 = 0x0000_0002;
+const SS_NOPREFIX_FLAG: u32 = 0x0000_0080;
+const SS_CENTERIMAGE_FLAG: u32 = 0x0000_0200;
+const SS_ENDELLIPSIS_FLAG: u32 = 0x0000_4000;
+
+const ID_STATUS_TITLE: usize = 9;
 const ID_STATUS_LBL: usize = 10;
 const ID_STATS_LBL: usize = 11;
 const ID_ACCOUNT_LBL: usize = 12;
@@ -64,6 +75,10 @@ const ID_BTN_CONNECT: usize = 17;
 const ID_BTN_OAUTH: usize = 18;
 const ID_BTN_TOKEN: usize = 19;
 const ID_BTN_LOGOUT: usize = 20;
+const ID_VERSION_LBL: usize = 21;
+const ID_IP_LBL: usize = 22;
+const ID_IP_VAL: usize = 23;
+const ID_BTN_IP_REFRESH: usize = 24;
 
 const IDM_OPEN: usize = 200;
 const IDM_STATUS: usize = 201;
@@ -74,6 +89,21 @@ const IDM_EXIT: usize = 299;
 
 const DLG_CLASS: &str = "NordLiteInputDialog";
 const ID_DLG_EDIT: usize = 301;
+
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+const CLR_BG: u32 = rgb(245, 246, 248);
+const CLR_CARD: u32 = rgb(255, 255, 255);
+const CLR_BORDER: u32 = rgb(220, 224, 232);
+const CLR_DIVIDER: u32 = rgb(235, 238, 242);
+const CLR_TEXT: u32 = rgb(20, 24, 33);
+const CLR_MUTED: u32 = rgb(96, 106, 120);
+const CLR_DOT_IDLE: u32 = rgb(156, 163, 175);
+const CLR_DOT_OK: u32 = rgb(22, 163, 74);
+const CLR_DOT_WARN: u32 = rgb(217, 119, 6);
+const CLR_DOT_ERR: u32 = rgb(220, 38, 38);
 
 const PROFILES: &[(&str, bool, Option<&str>)] = &[
     ("Dedicated IP", true, None),
@@ -90,20 +120,54 @@ const PROFILES: &[(&str, bool, Option<&str>)] = &[
     ("Australia (au)", false, Some("au")),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DotState {
+    Idle,
+    Connecting,
+    Connected,
+    Error,
+}
+
+struct IpResult {
+    gen: u64,
+    ip: Result<String, String>,
+}
+
+struct AppLayout {
+    dpi: u32,
+    card_rect: RECT,
+    card_div_y: i32,
+    footer_div_y: i32,
+    dot_rect: RECT,
+}
+
 struct AppState {
     settings: Settings,
-    status_text: String,
+    status_title: String,
+    status_detail: String,
     stats_text: String,
+    ip_text: String,
+    ip_checking: bool,
+    ip_req_gen: u64,
+    dot_state: DotState,
     signed_in: bool,
     connecting: bool,
     exiting: bool,
     cancel_flag: Arc<AtomicBool>,
     tunnel: Option<ActiveTunnel>,
     pending_oauth: Option<OAuthSession>,
-    custom_font: HGDIOBJ,
+    layout: AppLayout,
+    custom_fonts: Vec<HGDIOBJ>,
     font: HGDIOBJ,
+    brush_bg: HBRUSH,
+    brush_card: HBRUSH,
     hwnd: HWND,
+    hwnd_status_title: HWND,
+    hwnd_version: HWND,
     hwnd_status: HWND,
+    hwnd_ip_lbl: HWND,
+    hwnd_ip: HWND,
+    hwnd_ip_refresh: HWND,
     hwnd_stats: HWND,
     hwnd_account: HWND,
     hwnd_profile: HWND,
@@ -152,6 +216,16 @@ fn set_text(hwnd: HWND, text: &str) {
     }
 }
 
+fn set_dot_state(st: &mut AppState, next: DotState) {
+    if st.dot_state != next {
+        st.dot_state = next;
+        unsafe {
+            InvalidateRect(st.hwnd, &st.layout.dot_rect, 0);
+            InvalidateRect(st.hwnd_status_title, null(), 1);
+        }
+    }
+}
+
 fn set_tray_tip(hwnd: HWND, msg_id: u32, tip: &str) {
     let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -185,22 +259,24 @@ fn refresh_stats(st: &mut AppState) {
             Ok(stats) => {
                 let hs = if stats.handshake_ok { "OK" } else { "Pending" };
                 let mut text = format!(
-                    "Handshake: {hs}  |  RX: {}  |  TX: {}",
+                    "Handshake: {hs}  \u{00B7}  RX: {}  \u{00B7}  TX: {}",
                     format_bytes(stats.rx_bytes),
                     format_bytes(stats.tx_bytes)
                 );
                 if !stats.handshake_ok {
                     if let Some(log) = crate::wg::last_driver_log() {
-                        let short: String = log.chars().take(90).collect();
-                        text.push_str(&format!("  |  {short}"));
-                    } else if let Some(path) = crate::wg::driver_log_path() {
-                        text.push_str(&format!("  |  log: {}", path.display()));
+                        let short: String = log.chars().take(60).collect();
+                        text.push_str(&format!("  \u{00B7}  {short}"));
                     }
+                    set_dot_state(st, DotState::Connecting);
+                } else {
+                    set_dot_state(st, DotState::Connected);
                 }
                 st.stats_text = text;
             }
             Err(code) => {
                 st.stats_text = format!("Handshake: Pending (stats err {code})");
+                set_dot_state(st, DotState::Connecting);
             }
         }
     } else {
@@ -210,14 +286,19 @@ fn refresh_stats(st: &mut AppState) {
 }
 
 fn refresh_ui(st: &AppState) {
-    set_text(st.hwnd_status, &st.status_text);
+    set_text(st.hwnd_status_title, &st.status_title);
+    set_text(st.hwnd_status, &st.status_detail);
+    set_text(st.hwnd_ip, &st.ip_text);
     set_text(st.hwnd_stats, &st.stats_text);
     set_text(
         st.hwnd_account,
         &format!(
-            "Account: {}  |  v{}",
-            if st.signed_in { "Signed in" } else { "Not signed in" },
-            env!("CARGO_PKG_VERSION")
+            "Account: {}",
+            if st.signed_in {
+                "Signed in"
+            } else {
+                "Not signed in"
+            }
         ),
     );
 
@@ -240,19 +321,75 @@ fn refresh_ui(st: &AppState) {
     );
 
     unsafe {
-        EnableWindow(st.hwnd_profile, i32::from(!st.connecting && st.tunnel.is_none()));
-        EnableWindow(st.hwnd_ks, i32::from(!st.connecting && st.tunnel.is_none()));
-        EnableWindow(st.hwnd_connect, i32::from(st.signed_in || st.connecting || st.tunnel.is_some()));
+        EnableWindow(st.hwnd_ip_refresh, i32::from(!st.ip_checking));
+        EnableWindow(
+            st.hwnd_profile,
+            i32::from(!st.connecting && st.tunnel.is_none()),
+        );
+        EnableWindow(
+            st.hwnd_ks,
+            i32::from(!st.connecting && st.tunnel.is_none()),
+        );
+        EnableWindow(
+            st.hwnd_connect,
+            i32::from(st.signed_in || st.connecting || st.tunnel.is_some()),
+        );
         EnableWindow(st.hwnd_oauth, i32::from(!st.connecting));
-        EnableWindow(st.hwnd_logout, i32::from(st.signed_in && !st.connecting && st.tunnel.is_none()));
+        EnableWindow(
+            st.hwnd_logout,
+            i32::from(st.signed_in && !st.connecting && st.tunnel.is_none()),
+        );
 
         SendMessageW(st.hwnd_ks, BM_SETCHECK, usize::from(st.settings.killswitch), 0);
-        SendMessageW(st.hwnd_min, BM_SETCHECK, usize::from(st.settings.minimize_to_tray), 0);
-        SendMessageW(st.hwnd_auto, BM_SETCHECK, usize::from(st.settings.auto_connect), 0);
+        SendMessageW(
+            st.hwnd_min,
+            BM_SETCHECK,
+            usize::from(st.settings.minimize_to_tray),
+            0,
+        );
+        SendMessageW(
+            st.hwnd_auto,
+            BM_SETCHECK,
+            usize::from(st.settings.auto_connect),
+            0,
+        );
     }
 
-    let tip = format!("nordlite — {}", st.status_text);
+    let tip = if let Some(tunnel) = st.tunnel.as_ref() {
+        format!("nordlite — {} ({})", st.status_title, tunnel.server().hostname)
+    } else {
+        format!("nordlite — {}", st.status_title)
+    };
     set_tray_tip(st.hwnd, NIM_MODIFY, &tip);
+}
+
+fn start_ip_check(st: &mut AppState, delay_ms: u64, retry_once: bool) {
+    st.ip_req_gen = st.ip_req_gen.wrapping_add(1);
+    let gen = st.ip_req_gen;
+    st.ip_checking = true;
+    st.ip_text = "Checking...".to_string();
+    set_text(st.hwnd_ip, &st.ip_text);
+    unsafe {
+        EnableWindow(st.hwnd_ip_refresh, 0);
+    }
+
+    let hwnd_raw = st.hwnd as usize;
+    std::thread::spawn(move || {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        let mut ip = winhttp::fetch_public_ip();
+        if ip.is_err() && retry_once {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            ip = winhttp::fetch_public_ip();
+        }
+        let boxed = Box::into_raw(Box::new(IpResult { gen, ip }));
+        unsafe {
+            if PostMessageW(hwnd_raw as HWND, WM_IP_DONE, 0, boxed as LPARAM) == 0 {
+                drop(Box::from_raw(boxed));
+            }
+        }
+    });
 }
 
 fn trim_working_set() {
@@ -284,7 +421,9 @@ fn start_connect(st: &mut AppState) {
         return;
     }
     if !st.signed_in {
-        st.status_text = "Sign in first (OAuth Login or Access Token).".to_string();
+        st.status_title = "Sign in required".to_string();
+        st.status_detail = "Click OAuth Login or Access Token first.".to_string();
+        set_dot_state(st, DotState::Idle);
         refresh_ui(st);
         return;
     }
@@ -292,8 +431,10 @@ fn start_connect(st: &mut AppState) {
     let flag = Arc::new(AtomicBool::new(false));
     st.cancel_flag = flag.clone();
     st.connecting = true;
-    st.status_text = "Connecting...".to_string();
-    st.stats_text = "Resolving server and opening tunnel...".to_string();
+    st.status_title = "Connecting...".to_string();
+    st.status_detail = "Resolving server and opening tunnel...".to_string();
+    st.stats_text = "Waiting for handshake...".to_string();
+    set_dot_state(st, DotState::Connecting);
     refresh_ui(st);
 
     let (_, dedicated, country) = PROFILES
@@ -329,20 +470,27 @@ fn start_connect(st: &mut AppState) {
 fn disconnect_or_cancel(st: &mut AppState) {
     if st.connecting {
         st.cancel_flag.store(true, Ordering::SeqCst);
-        st.status_text = "Cancelling...".to_string();
+        st.status_title = "Cancelling...".to_string();
+        st.status_detail = "Tearing down tunnel...".to_string();
+        set_dot_state(st, DotState::Connecting);
         refresh_ui(st);
         return;
     }
     if st.tunnel.take().is_some() {
-        st.status_text = "Disconnected".to_string();
+        st.status_title = "Disconnected".to_string();
+        st.status_detail = "Ready to connect.".to_string();
+        set_dot_state(st, DotState::Idle);
         refresh_stats(st);
         update_stats_timer(st);
         refresh_ui(st);
+        start_ip_check(st, 450, true);
     }
 }
 
 fn start_oauth_flow(st: &mut AppState) {
-    st.status_text = "Starting OAuth sign-in...".to_string();
+    st.status_title = "Signing in...".to_string();
+    st.status_detail = "Starting OAuth sign-in...".to_string();
+    set_dot_state(st, DotState::Connecting);
     refresh_ui(st);
 
     let hwnd_raw = st.hwnd as usize;
@@ -363,7 +511,9 @@ fn finish_oauth_with_input(st: &mut AppState, callback_input: String) {
         return;
     };
     oauth_cb::unregister_handler();
-    st.status_text = "Exchanging OAuth token...".to_string();
+    st.status_title = "Signing in...".to_string();
+    st.status_detail = "Exchanging OAuth token...".to_string();
+    set_dot_state(st, DotState::Connecting);
     refresh_ui(st);
 
     let hwnd_raw = st.hwnd as usize;
@@ -386,7 +536,9 @@ fn finish_oauth_with_input(st: &mut AppState, callback_input: String) {
 }
 
 fn start_token_login(st: &mut AppState, token: String) {
-    st.status_text = "Validating Access Token...".to_string();
+    st.status_title = "Signing in...".to_string();
+    st.status_detail = "Validating Access Token...".to_string();
+    set_dot_state(st, DotState::Connecting);
     refresh_ui(st);
 
     let hwnd_raw = st.hwnd as usize;
@@ -423,7 +575,12 @@ fn show_tray_menu(st: &AppState) {
         }
         let open_w = wide("Open nordlite");
         AppendMenuW(menu, MF_STRING, IDM_OPEN, open_w.as_ptr());
-        let status_w = wide(&st.status_text);
+        let status_label = if let Some(t) = st.tunnel.as_ref() {
+            format!("{} ({})", st.status_title, t.server().hostname)
+        } else {
+            st.status_title.clone()
+        };
+        let status_w = wide(&status_label);
         AppendMenuW(menu, MF_STRING | MF_GRAYED, IDM_STATUS, status_w.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
@@ -588,7 +745,7 @@ unsafe fn prompt_input_dialog(
         "STATIC",
         prompt,
         0,
-        WS_CHILD | WS_VISIBLE,
+        WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG,
         scale(14, dpi),
         scale(14, dpi),
         cw - scale(28, dpi),
@@ -597,7 +754,6 @@ unsafe fn prompt_input_dialog(
         0,
         font,
     );
-
     let edit_style = WS_CHILD
         | WS_VISIBLE
         | WS_TABSTOP
@@ -721,6 +877,59 @@ fn shutdown_and_destroy(st: &mut AppState) {
     }
 }
 
+unsafe fn paint_main_window(hwnd: HWND, st: &AppState) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    if hdc.is_null() {
+        return;
+    }
+
+    FillRect(hdc, &ps.rcPaint, st.brush_bg);
+
+    let dpi = st.layout.dpi;
+    let c = st.layout.card_rect;
+    let radius = scale(8, dpi);
+
+    // Rounded white status card with crisp 1px border.
+    let border_pen = CreatePen(PS_SOLID as i32, 1, CLR_BORDER);
+    let old_pen = SelectObject(hdc, border_pen);
+    let old_brush = SelectObject(hdc, st.brush_card);
+    RoundRect(hdc, c.left, c.top, c.right, c.bottom, radius, radius);
+
+    // Subtle divider inside status card separating server line and Public IP row.
+    let div_pen = CreatePen(PS_SOLID as i32, 1, CLR_DIVIDER);
+    SelectObject(hdc, div_pen);
+    let inset = scale(14, dpi);
+    MoveToEx(hdc, c.left + inset, st.layout.card_div_y, null_mut());
+    LineTo(hdc, c.right - inset, st.layout.card_div_y);
+
+    // Subtle divider above account footer.
+    SelectObject(hdc, border_pen);
+    MoveToEx(hdc, c.left, st.layout.footer_div_y, null_mut());
+    LineTo(hdc, c.right, st.layout.footer_div_y);
+
+    // Colored status indicator dot.
+    let dot_color = match st.dot_state {
+        DotState::Idle => CLR_DOT_IDLE,
+        DotState::Connecting => CLR_DOT_WARN,
+        DotState::Connected => CLR_DOT_OK,
+        DotState::Error => CLR_DOT_ERR,
+    };
+    let dot_brush = CreateSolidBrush(dot_color);
+    SelectObject(hdc, GetStockObject(NULL_PEN));
+    SelectObject(hdc, dot_brush);
+    let d = st.layout.dot_rect;
+    Ellipse(hdc, d.left, d.top, d.right, d.bottom);
+
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(dot_brush);
+    DeleteObject(div_pen);
+    DeleteObject(border_pen);
+
+    EndPaint(hwnd, &ps);
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -728,8 +937,60 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_PAINT => {
+            if let Some(st) = get_state(hwnd) {
+                paint_main_window(hwnd, st);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CTLCOLORSTATIC => {
-            SetBkMode(wparam as HDC, TRANSPARENT as i32);
+            let hdc = wparam as HDC;
+            let ctrl = lparam as HWND;
+            if let Some(st) = get_state(hwnd) {
+                let in_card = ctrl == st.hwnd_status_title
+                    || ctrl == st.hwnd_version
+                    || ctrl == st.hwnd_status
+                    || ctrl == st.hwnd_ip_lbl
+                    || ctrl == st.hwnd_ip
+                    || ctrl == st.hwnd_stats;
+                SetBkMode(hdc, OPAQUE as i32);
+                if in_card {
+                    SetBkColor(hdc, CLR_CARD);
+                    let color = if ctrl == st.hwnd_status_title {
+                        if st.dot_state == DotState::Error {
+                            CLR_DOT_ERR
+                        } else {
+                            CLR_TEXT
+                        }
+                    } else if ctrl == st.hwnd_ip {
+                        CLR_TEXT
+                    } else {
+                        CLR_MUTED
+                    };
+                    SetTextColor(hdc, color);
+                    return st.brush_card as LRESULT;
+                }
+                SetBkColor(hdc, CLR_BG);
+                let color = if ctrl == st.hwnd_account {
+                    CLR_MUTED
+                } else {
+                    CLR_TEXT
+                };
+                SetTextColor(hdc, color);
+                return st.brush_bg as LRESULT;
+            }
+            SetBkMode(hdc, TRANSPARENT as i32);
+            GetSysColorBrush(COLOR_BTNFACE) as LRESULT
+        }
+        WM_CTLCOLORBTN => {
+            let ctrl = lparam as HWND;
+            if let Some(st) = get_state(hwnd) {
+                if ctrl == st.hwnd_ip_refresh {
+                    return st.brush_card as LRESULT;
+                }
+                return st.brush_bg as LRESULT;
+            }
             GetSysColorBrush(COLOR_BTNFACE) as LRESULT
         }
         WM_TIMER => {
@@ -754,8 +1015,10 @@ unsafe extern "system" fn wnd_proc(
                     && !cds_ref.lpData.is_null()
                     && cds_ref.cbData > 0
                 {
-                    let bytes =
-                        core::slice::from_raw_parts(cds_ref.lpData as *const u8, cds_ref.cbData as usize);
+                    let bytes = core::slice::from_raw_parts(
+                        cds_ref.lpData as *const u8,
+                        cds_ref.cbData as usize,
+                    );
                     let url = String::from_utf8_lossy(bytes).into_owned();
                     if let Some(st) = get_state(hwnd) {
                         if st.pending_oauth.is_some() {
@@ -778,33 +1041,54 @@ unsafe extern "system" fn wnd_proc(
                 match res {
                     Ok(tunnel) => {
                         let srv = tunnel.server();
-                        st.status_text = format!(
-                            "Connected: {} ({}, load {}%)",
+                        st.status_title = "Connected".to_string();
+                        st.status_detail = format!(
+                            "{}  \u{00B7}  {}  \u{00B7}  load {}%",
                             srv.hostname, srv.station, srv.load
                         );
                         st.tunnel = Some(tunnel);
                         refresh_stats(st);
                         update_stats_timer(st);
+                        refresh_ui(st);
+                        start_ip_check(st, 350, true);
                     }
                     Err(e) => {
-                        let mut msg = if e == "Cancelled" {
-                            "Disconnected".to_string()
+                        if e == "Cancelled" {
+                            st.status_title = "Disconnected".to_string();
+                            st.status_detail = "Ready to connect.".to_string();
+                            set_dot_state(st, DotState::Idle);
                         } else {
-                            format!("Error: {e}")
-                        };
-                        if e != "Cancelled" {
+                            let mut msg = e;
                             if let Some(p) = crate::wg::driver_log_path() {
                                 if p.exists() {
                                     msg.push_str(&format!("  (log: {})", p.display()));
                                 }
                             }
+                            st.status_title = "Connection failed".to_string();
+                            st.status_detail = msg;
+                            set_dot_state(st, DotState::Error);
                         }
-                        st.status_text = msg;
                         st.stats_text = "Idle".to_string();
                         update_stats_timer(st);
+                        refresh_ui(st);
+                        start_ip_check(st, 300, false);
                     }
                 }
-                refresh_ui(st);
+            }
+            0
+        }
+        WM_IP_DONE => {
+            let res = *Box::from_raw(lparam as *mut IpResult);
+            if let Some(st) = get_state(hwnd) {
+                if res.gen == st.ip_req_gen {
+                    st.ip_checking = false;
+                    st.ip_text = match res.ip {
+                        Ok(ip) => ip,
+                        Err(_) => "Unavailable".to_string(),
+                    };
+                    set_text(st.hwnd_ip, &st.ip_text);
+                    EnableWindow(st.hwnd_ip_refresh, 1);
+                }
             }
             0
         }
@@ -816,16 +1100,20 @@ unsafe extern "system" fn wnd_proc(
                         let redirect = session.redirect_uri.clone();
                         let reg_ok = oauth_cb::register_handler().is_ok();
                         st.pending_oauth = Some(session);
-                        st.status_text = if reg_ok {
+                        st.status_title = "Signing in...".to_string();
+                        st.status_detail = if reg_ok {
                             "Waiting for browser sign-in (or Paste Callback)...".to_string()
                         } else {
                             "Sign in, then click Paste Callback.".to_string()
                         };
+                        set_dot_state(st, DotState::Connecting);
                         refresh_ui(st);
                         open_url_in_browser(hwnd, &redirect);
                     }
                     Err(e) => {
-                        st.status_text = format!("OAuth error: {e}");
+                        st.status_title = "OAuth failed".to_string();
+                        st.status_detail = e;
+                        set_dot_state(st, DotState::Error);
                         refresh_ui(st);
                     }
                 }
@@ -838,10 +1126,14 @@ unsafe extern "system" fn wnd_proc(
                 match res {
                     Ok(()) => {
                         st.signed_in = true;
-                        st.status_text = "Signed in. Ready to connect.".to_string();
+                        st.status_title = "Disconnected".to_string();
+                        st.status_detail = "Signed in. Ready to connect.".to_string();
+                        set_dot_state(st, DotState::Idle);
                     }
                     Err(e) => {
-                        st.status_text = format!("Login failed: {e}");
+                        st.status_title = "Login failed".to_string();
+                        st.status_detail = e;
+                        set_dot_state(st, DotState::Error);
                     }
                 }
                 refresh_ui(st);
@@ -921,6 +1213,9 @@ unsafe extern "system" fn wnd_proc(
                             SendMessageW(st.hwnd_auto, BM_GETCHECK, 0, 0) != 0;
                         settings::save(&st.settings);
                     }
+                    ID_BTN_IP_REFRESH => {
+                        start_ip_check(st, 0, false);
+                    }
                     ID_BTN_CONNECT => {
                         if st.connecting || st.tunnel.is_some() {
                             disconnect_or_cancel(st);
@@ -957,7 +1252,9 @@ unsafe extern "system" fn wnd_proc(
                         oauth_cb::unregister_handler();
                         st.pending_oauth = None;
                         st.signed_in = false;
-                        st.status_text = "Signed out.".to_string();
+                        st.status_title = "Signed out".to_string();
+                        st.status_detail = "Sign in to get started.".to_string();
+                        set_dot_state(st, DotState::Idle);
                         refresh_ui(st);
                     }
                     IDM_OPEN => restore_window(st),
@@ -990,8 +1287,16 @@ unsafe extern "system" fn wnd_proc(
                     oauth_cb::unregister_handler();
                 }
                 st.tunnel = None;
-                if !st.custom_font.is_null() {
-                    DeleteObject(st.custom_font);
+                for hf in st.custom_fonts.drain(..) {
+                    if !hf.is_null() {
+                        DeleteObject(hf);
+                    }
+                }
+                if !st.brush_card.is_null() {
+                    DeleteObject(st.brush_card);
+                }
+                if !st.brush_bg.is_null() {
+                    DeleteObject(st.brush_bg);
                 }
             }
             PostQuitMessage(0);
@@ -1001,7 +1306,15 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-unsafe fn create_ui_font() -> (HGDIOBJ, HGDIOBJ) {
+struct UiFonts {
+    regular: HGDIOBJ,
+    title: HGDIOBJ,
+    ip: HGDIOBJ,
+    small: HGDIOBJ,
+    owned: Vec<HGDIOBJ>,
+}
+
+unsafe fn create_ui_fonts() -> UiFonts {
     let mut ncm: NONCLIENTMETRICSW = zeroed();
     ncm.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
     if SystemParametersInfoW(
@@ -1011,12 +1324,61 @@ unsafe fn create_ui_font() -> (HGDIOBJ, HGDIOBJ) {
         0,
     ) != 0
     {
-        let hfont = CreateFontIndirectW(&ncm.lfMessageFont);
-        if !hfont.is_null() {
-            return (hfont, hfont);
+        let mut owned = Vec::with_capacity(4);
+        let base_lf = ncm.lfMessageFont;
+        let regular = CreateFontIndirectW(&base_lf);
+        if !regular.is_null() {
+            owned.push(regular);
+
+            let mut title_lf = base_lf;
+            title_lf.lfHeight = ((base_lf.lfHeight as f32) * 1.28).round() as i32;
+            title_lf.lfWeight = FW_SEMIBOLD as i32;
+            let title = CreateFontIndirectW(&title_lf);
+            let title_h = if !title.is_null() {
+                owned.push(title);
+                title
+            } else {
+                regular
+            };
+
+            let mut ip_lf = base_lf;
+            ip_lf.lfHeight = ((base_lf.lfHeight as f32) * 1.12).round() as i32;
+            ip_lf.lfWeight = FW_SEMIBOLD as i32;
+            let ip = CreateFontIndirectW(&ip_lf);
+            let ip_h = if !ip.is_null() {
+                owned.push(ip);
+                ip
+            } else {
+                regular
+            };
+
+            let mut small_lf = base_lf;
+            small_lf.lfHeight = ((base_lf.lfHeight as f32) * 0.92).round() as i32;
+            let small = CreateFontIndirectW(&small_lf);
+            let small_h = if !small.is_null() {
+                owned.push(small);
+                small
+            } else {
+                regular
+            };
+
+            return UiFonts {
+                regular,
+                title: title_h,
+                ip: ip_h,
+                small: small_h,
+                owned,
+            };
         }
     }
-    (null_mut(), GetStockObject(DEFAULT_GUI_FONT))
+    let fallback = GetStockObject(DEFAULT_GUI_FONT);
+    UiFonts {
+        regular: fallback,
+        title: fallback,
+        ip: fallback,
+        small: fallback,
+        owned: Vec::new(),
+    }
 }
 
 pub fn run() -> Result<(), String> {
@@ -1037,41 +1399,46 @@ pub fn run() -> Result<(), String> {
         };
         InitCommonControlsEx(&icc);
 
+        let brush_bg = CreateSolidBrush(CLR_BG);
+        let brush_card = CreateSolidBrush(CLR_CARD);
+
         let hinst = GetModuleHandleW(null());
         let wc = WNDCLASSW {
-            style: 0,
+            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinst,
             hIcon: LoadIconW(null_mut(), IDI_SHIELD),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
+            hbrBackground: brush_bg,
             lpszMenuName: null(),
             lpszClassName: cls_w.as_ptr(),
         };
         RegisterClassW(&wc);
 
-        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let hwnd = CreateWindowExW(
             0,
             cls_w.as_ptr(),
             wide(&format!(
-                "nordlite {} — Just a NordVPN Client",
+                "nordlite {} \u{2014} Just a NordVPN Client",
                 env!("CARGO_PKG_VERSION")
             ))
             .as_ptr(),
             style,
             200,
             200,
-            380,
-            325,
+            400,
+            400,
             null_mut(),
             null_mut(),
             hinst,
             null(),
         );
         if hwnd.is_null() {
+            DeleteObject(brush_card);
+            DeleteObject(brush_bg);
             return Err("Failed to create main window.".to_string());
         }
 
@@ -1081,8 +1448,8 @@ pub fn run() -> Result<(), String> {
 
         // Size & center window for actual monitor DPI.
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let cw = scale(380, dpi);
-        let ch = scale(292, dpi);
+        let cw = scale(400, dpi);
+        let ch = scale(400, dpi);
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -1094,85 +1461,169 @@ pub fn run() -> Result<(), String> {
         let wh = rect.bottom - rect.top;
         let wx = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2;
         let wy = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
-        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
-            hwnd,
-            null_mut(),
-            wx,
-            wy,
-            ww,
-            wh,
-            windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
-        );
+        SetWindowPos(hwnd, null_mut(), wx, wy, ww, wh, SWP_NOZORDER);
 
-        let (custom_font, font) = create_ui_font();
+        let fonts = create_ui_fonts();
         let pad = scale(16, dpi);
         let inner_w = cw - pad * 2;
 
-        let hwnd_status = make_ctrl(
+        // Card geometry.
+        let card_y = scale(14, dpi);
+        let card_h = scale(126, dpi);
+        let card_rect = RECT {
+            left: pad,
+            top: card_y,
+            right: pad + inner_w,
+            bottom: card_y + card_h,
+        };
+        let cpad = scale(14, dpi);
+        let cx = card_rect.left + cpad;
+        let c_inner_w = inner_w - cpad * 2;
+        let card_div_y = card_y + scale(58, dpi);
+        let dot_d = scale(10, dpi);
+        let dot_rect = RECT {
+            left: cx,
+            top: card_y + scale(15, dpi),
+            right: cx + dot_d,
+            bottom: card_y + scale(15, dpi) + dot_d,
+        };
+        let footer_div_y = scale(324, dpi);
+
+        let layout = AppLayout {
+            dpi,
+            card_rect,
+            card_div_y,
+            footer_div_y,
+            dot_rect,
+        };
+
+        // Inside status card.
+        let ver_w = scale(56, dpi);
+        let title_x = dot_rect.right + scale(8, dpi);
+        let hwnd_status_title = make_ctrl(
             "STATIC",
             "Disconnected",
             0,
-            WS_CHILD | WS_VISIBLE,
-            pad,
-            scale(14, dpi),
-            inner_w,
-            scale(20, dpi),
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_ENDELLIPSIS_FLAG,
+            title_x,
+            card_y + scale(9, dpi),
+            card_rect.right - cpad - ver_w - title_x,
+            scale(24, dpi),
+            hwnd,
+            ID_STATUS_TITLE,
+            fonts.title,
+        );
+        let hwnd_version = make_ctrl(
+            "STATIC",
+            &format!("v{}", env!("CARGO_PKG_VERSION")),
+            0,
+            WS_CHILD | WS_VISIBLE | SS_RIGHT_FLAG | SS_NOPREFIX_FLAG,
+            card_rect.right - cpad - ver_w,
+            card_y + scale(13, dpi),
+            ver_w,
+            scale(18, dpi),
+            hwnd,
+            ID_VERSION_LBL,
+            fonts.small,
+        );
+        let hwnd_status = make_ctrl(
+            "STATIC",
+            "Ready to connect.",
+            0,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_ENDELLIPSIS_FLAG,
+            cx,
+            card_y + scale(34, dpi),
+            c_inner_w,
+            scale(18, dpi),
             hwnd,
             ID_STATUS_LBL,
-            font,
+            fonts.small,
+        );
+
+        let ip_lbl_w = scale(62, dpi);
+        let ref_w = scale(66, dpi);
+        let ip_row_y = card_y + scale(67, dpi);
+        let hwnd_ip_lbl = make_ctrl(
+            "STATIC",
+            "Public IP",
+            0,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_CENTERIMAGE_FLAG,
+            cx,
+            ip_row_y,
+            ip_lbl_w,
+            scale(24, dpi),
+            hwnd,
+            ID_IP_LBL,
+            fonts.small,
+        );
+        let hwnd_ip = make_ctrl(
+            "STATIC",
+            "Checking...",
+            0,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_CENTERIMAGE_FLAG | SS_ENDELLIPSIS_FLAG,
+            cx + ip_lbl_w + scale(2, dpi),
+            ip_row_y,
+            c_inner_w - ip_lbl_w - ref_w - scale(10, dpi),
+            scale(24, dpi),
+            hwnd,
+            ID_IP_VAL,
+            fonts.ip,
+        );
+        let hwnd_ip_refresh = make_ctrl(
+            "BUTTON",
+            "Refresh",
+            0,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32),
+            card_rect.right - cpad - ref_w,
+            ip_row_y + scale(1, dpi),
+            ref_w,
+            scale(22, dpi),
+            hwnd,
+            ID_BTN_IP_REFRESH,
+            fonts.small,
         );
         let hwnd_stats = make_ctrl(
             "STATIC",
             "Idle",
             0,
-            WS_CHILD | WS_VISIBLE,
-            pad,
-            scale(36, dpi),
-            inner_w,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_ENDELLIPSIS_FLAG,
+            cx,
+            card_y + scale(97, dpi),
+            c_inner_w,
             scale(18, dpi),
             hwnd,
             ID_STATS_LBL,
-            font,
-        );
-        let hwnd_account = make_ctrl(
-            "STATIC",
-            "Account",
-            0,
-            WS_CHILD | WS_VISIBLE,
-            pad,
-            scale(60, dpi),
-            inner_w,
-            scale(18, dpi),
-            hwnd,
-            ID_ACCOUNT_LBL,
-            font,
+            fonts.small,
         );
 
+        // Location & options.
+        let loc_y = scale(156, dpi);
+        let loc_lbl_w = scale(64, dpi);
         let _loc_lbl = make_ctrl(
             "STATIC",
-            "Location:",
+            "Location",
             0,
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_CENTERIMAGE_FLAG,
             pad,
-            scale(92, dpi),
-            scale(64, dpi),
-            scale(20, dpi),
+            loc_y,
+            loc_lbl_w,
+            scale(24, dpi),
             hwnd,
             0,
-            font,
+            fonts.regular,
         );
         let hwnd_profile = make_ctrl(
             "COMBOBOX",
             "",
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | (CBS_DROPDOWNLIST as u32),
-            pad + scale(70, dpi),
-            scale(88, dpi),
-            inner_w - scale(70, dpi),
+            pad + loc_lbl_w + scale(6, dpi),
+            loc_y,
+            inner_w - loc_lbl_w - scale(6, dpi),
             scale(220, dpi),
             hwnd,
             ID_PROFILE_CB,
-            font,
+            fonts.regular,
         );
         for (label, _, _) in PROFILES {
             let lw = wide(label);
@@ -1186,12 +1637,12 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
             pad,
-            scale(126, dpi),
+            scale(192, dpi),
             inner_w,
             scale(22, dpi),
             hwnd,
             ID_KS_CHK,
-            font,
+            fonts.regular,
         );
         let hwnd_min = make_ctrl(
             "BUTTON",
@@ -1199,12 +1650,12 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
             pad,
-            scale(152, dpi),
+            scale(216, dpi),
             inner_w,
             scale(22, dpi),
             hwnd,
             ID_MIN_CHK,
-            font,
+            fonts.regular,
         );
         let hwnd_auto = make_ctrl(
             "BUTTON",
@@ -1212,12 +1663,12 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
             pad,
-            scale(178, dpi),
+            scale(240, dpi),
             inner_w,
             scale(22, dpi),
             hwnd,
             ID_AUTO_CHK,
-            font,
+            fonts.regular,
         );
 
         let hwnd_connect = make_ctrl(
@@ -1226,17 +1677,31 @@ pub fn run() -> Result<(), String> {
             0,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_DEFPUSHBUTTON as u32),
             pad,
-            scale(212, dpi),
+            scale(274, dpi),
             inner_w,
-            scale(32, dpi),
+            scale(36, dpi),
             hwnd,
             ID_BTN_CONNECT,
-            font,
+            fonts.regular,
         );
 
+        // Footer account row.
+        let hwnd_account = make_ctrl(
+            "STATIC",
+            "Account",
+            0,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG,
+            pad,
+            scale(334, dpi),
+            inner_w,
+            scale(18, dpi),
+            hwnd,
+            ID_ACCOUNT_LBL,
+            fonts.small,
+        );
         let gap = scale(8, dpi);
         let btn_w = (inner_w - gap * 2) / 3;
-        let row_y = scale(252, dpi);
+        let row_y = scale(356, dpi);
         let hwnd_oauth = make_ctrl(
             "BUTTON",
             "OAuth Login",
@@ -1248,7 +1713,7 @@ pub fn run() -> Result<(), String> {
             scale(28, dpi),
             hwnd,
             ID_BTN_OAUTH,
-            font,
+            fonts.regular,
         );
         let hwnd_token = make_ctrl(
             "BUTTON",
@@ -1261,7 +1726,7 @@ pub fn run() -> Result<(), String> {
             scale(28, dpi),
             hwnd,
             ID_BTN_TOKEN,
-            font,
+            fonts.regular,
         );
         let hwnd_logout = make_ctrl(
             "BUTTON",
@@ -1274,28 +1739,41 @@ pub fn run() -> Result<(), String> {
             scale(28, dpi),
             hwnd,
             ID_BTN_LOGOUT,
-            font,
+            fonts.regular,
         );
 
         let auto_connect = saved.auto_connect && signed_in;
         let state = Box::new(AppState {
             settings: saved,
-            status_text: if signed_in {
-                "Disconnected".to_string()
+            status_title: "Disconnected".to_string(),
+            status_detail: if signed_in {
+                "Ready to connect.".to_string()
             } else {
                 "Sign in to get started.".to_string()
             },
             stats_text: "Idle".to_string(),
+            ip_text: "\u{2014}".to_string(),
+            ip_checking: false,
+            ip_req_gen: 0,
+            dot_state: DotState::Idle,
             signed_in,
             connecting: false,
             exiting: false,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             tunnel: None,
             pending_oauth: None,
-            custom_font,
-            font,
+            layout,
+            custom_fonts: fonts.owned,
+            font: fonts.regular,
+            brush_bg,
+            brush_card,
             hwnd,
+            hwnd_status_title,
+            hwnd_version,
             hwnd_status,
+            hwnd_ip_lbl,
+            hwnd_ip,
+            hwnd_ip_refresh,
             hwnd_stats,
             hwnd_account,
             hwnd_profile,
@@ -1310,12 +1788,14 @@ pub fn run() -> Result<(), String> {
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
-        set_tray_tip(hwnd, NIM_ADD, "nordlite — Disconnected");
+        set_tray_tip(hwnd, NIM_ADD, "nordlite \u{2014} Disconnected");
         refresh_ui(&*state_ptr);
         ShowWindow(hwnd, SW_SHOW);
 
         if auto_connect {
             start_connect(&mut *state_ptr);
+        } else {
+            start_ip_check(&mut *state_ptr, 0, false);
         }
 
         let mut msg: MSG = zeroed();

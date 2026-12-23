@@ -1,6 +1,6 @@
 [package]
 name = "nordlite"
-version = "0.3.8"
+version = "0.3.9"
 edition = "2021"
 description = "Just a NordVPN Client — 100% native ultralightweight Windows GUI client in Rust"
 license = "MIT"

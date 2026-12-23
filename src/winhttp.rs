@@ -132,3 +132,104 @@ impl HttpClient for WinHttpClient {
         }
     }
 }
+
+fn https_get_plain(host: &str, path: &str, timeout_ms: i32) -> Result<String, String> {
+    let ua = wide("nordlite/0.3");
+    let host_w = wide(host);
+    let method_w = wide("GET");
+    let path_w = wide(path);
+    let headers_w = wide("Accept: text/plain\r\n");
+
+    unsafe {
+        let session = HandleGuard(WinHttpOpen(
+            ua.as_ptr(),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            null(),
+            null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return Err(format!("WinHttpOpen failed ({})", GetLastError()));
+        }
+        WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+
+        let conn = HandleGuard(WinHttpConnect(session.0, host_w.as_ptr(), 443, 0));
+        if conn.0.is_null() {
+            return Err(format!("WinHttpConnect failed ({})", GetLastError()));
+        }
+
+        let req = HandleGuard(WinHttpOpenRequest(
+            conn.0,
+            method_w.as_ptr(),
+            path_w.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if req.0.is_null() {
+            return Err(format!("WinHttpOpenRequest failed ({})", GetLastError()));
+        }
+
+        let ok = WinHttpSendRequest(
+            req.0,
+            headers_w.as_ptr(),
+            headers_w.len().saturating_sub(1) as u32,
+            null(),
+            0,
+            0,
+            0,
+        );
+        if ok == 0 || WinHttpReceiveResponse(req.0, null_mut()) == 0 {
+            return Err(format!("WinHTTP request failed (error {})", GetLastError()));
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_len: u32 = core::mem::size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status_code as *mut u32).cast(),
+            &mut status_len,
+            null_mut(),
+        );
+        if status_code != 200 {
+            return Err(format!("HTTP {status_code}"));
+        }
+
+        let mut resp = Vec::new();
+        loop {
+            let mut avail: u32 = 0;
+            if WinHttpQueryDataAvailable(req.0, &mut avail) == 0 || avail == 0 {
+                break;
+            }
+            // Cap response so a captive portal / error body cannot grow unbounded.
+            if resp.len() >= 128 {
+                break;
+            }
+            let to_read = avail.min((128 - resp.len()) as u32);
+            let start = resp.len();
+            resp.resize(start + to_read as usize, 0);
+            let mut read: u32 = 0;
+            if WinHttpReadData(req.0, resp[start..].as_mut_ptr().cast(), to_read, &mut read) == 0 {
+                resp.truncate(start);
+                break;
+            }
+            resp.truncate(start + read as usize);
+        }
+
+        let text = String::from_utf8_lossy(&resp).trim().to_string();
+        if text.parse::<std::net::IpAddr>().is_ok() {
+            Ok(text)
+        } else {
+            Err("Invalid IP response".to_string())
+        }
+    }
+}
+
+/// Fetch the current public IPv4 address via HTTPS (plain text, validated as IpAddr).
+pub fn fetch_public_ip() -> Result<String, String> {
+    https_get_plain("api.ipify.org", "/", 6_000)
+        .or_else(|_| https_get_plain("ipv4.icanhazip.com", "/", 6_000))
+}
