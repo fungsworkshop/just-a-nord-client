@@ -8,12 +8,15 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_WRITE, REG_SZ,
 };
+use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_COPYDATA};
 
 pub const MAIN_WND_CLASS: &str = "JustANordClientMainWindow";
 pub const COPYDATA_OAUTH_MAGIC: usize = 0x4E4F_5244;
 
 const SUBKEY: &str = "Software\\Classes\\nordvpn";
+const ICON_SUBKEY: &str = "Software\\Classes\\nordvpn\\DefaultIcon";
+const SHELL_SUBKEY: &str = "Software\\Classes\\nordvpn\\shell";
 const CMD_SUBKEY: &str = "Software\\Classes\\nordvpn\\shell\\open\\command";
 
 fn wide(s: &str) -> Vec<u16> {
@@ -39,9 +42,11 @@ fn set_sz(key: HKEY, name: Option<&str>, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn register_handler() -> Result<(), String> {
+pub fn register_handler() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("failed to get exe path: {e}"))?;
-    let cmd = format!("\"{}\" --oauth-callback \"%1\"", exe.to_string_lossy());
+    let exe_str = exe.to_string_lossy();
+    let cmd = format!("\"{exe_str}\" --oauth-callback \"%1\"");
+    let icon_val = format!("\"{exe_str}\",0");
 
     unsafe {
         let mut key: HKEY = null_mut();
@@ -58,12 +63,48 @@ pub fn register_handler() -> Result<(), String> {
             null_mut(),
         );
         if status != 0 {
-            return Err(format!("RegCreateKeyExW failed (error {status})"));
+            return Err(format!("RegCreateKeyExW(nordvpn) failed (error {status})"));
         }
         let r1 = set_sz(key, None, "URL:NordVPN Protocol");
         let r2 = set_sz(key, Some("URL Protocol"), "");
         RegCloseKey(key);
         r1.and(r2)?;
+
+        let mut icon_key: HKEY = null_mut();
+        let icon_sub_w = wide(ICON_SUBKEY);
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            icon_sub_w.as_ptr(),
+            0,
+            null(),
+            0,
+            KEY_WRITE,
+            null(),
+            &mut icon_key,
+            null_mut(),
+        ) == 0
+        {
+            let _ = set_sz(icon_key, None, &icon_val);
+            RegCloseKey(icon_key);
+        }
+
+        let mut shell_key: HKEY = null_mut();
+        let shell_sub_w = wide(SHELL_SUBKEY);
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            shell_sub_w.as_ptr(),
+            0,
+            null(),
+            0,
+            KEY_WRITE,
+            null(),
+            &mut shell_key,
+            null_mut(),
+        ) == 0
+        {
+            let _ = set_sz(shell_key, None, "open");
+            RegCloseKey(shell_key);
+        }
 
         let mut cmd_key: HKEY = null_mut();
         let cmd_sub_w = wide(CMD_SUBKEY);
@@ -83,7 +124,11 @@ pub fn register_handler() -> Result<(), String> {
         }
         let r3 = set_sz(cmd_key, None, &cmd);
         RegCloseKey(cmd_key);
-        r3
+        r3?;
+
+        // Notify Windows Shell / browsers immediately that the URL protocol changed.
+        SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
+        Ok(cmd)
     }
 }
 
@@ -91,6 +136,7 @@ pub fn unregister_handler() {
     let sub_w = wide(SUBKEY);
     unsafe {
         RegDeleteTreeW(HKEY_CURRENT_USER, sub_w.as_ptr());
+        SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
     }
 }
 

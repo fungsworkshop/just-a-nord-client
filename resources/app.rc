@@ -5,8 +5,8 @@
 #endif
 
 1 VERSIONINFO
-FILEVERSION 0,9,0,0
-PRODUCTVERSION 0,9,0,0
+FILEVERSION 0,9,1,0
+PRODUCTVERSION 0,9,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -19,11 +19,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "fungsworkshop\0"
       VALUE "FileDescription", "Just a Nord Client\0"
-      VALUE "FileVersion", "0.9.0.0\0"
+      VALUE "FileVersion", "0.9.1.0\0"
       VALUE "InternalName", "Just a Nord Client\0"
       VALUE "OriginalFilename", "Just a Nord Client.exe\0"
       VALUE "ProductName", "Just a Nord Client\0"
-      VALUE "ProductVersion", "0.9\0"
+      VALUE "ProductVersion", "0.9.1\0"
     END
   END
   BLOCK "VarFileInfo"

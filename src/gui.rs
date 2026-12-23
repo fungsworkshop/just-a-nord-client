@@ -1272,13 +1272,20 @@ unsafe extern "system" fn wnd_proc(
                 match res {
                     Ok(session) => {
                         let redirect = session.redirect_uri.clone();
-                        let reg_ok = oauth_cb::register_handler().is_ok();
+                        let reg_res = oauth_cb::register_handler();
                         st.pending_oauth = Some(session);
                         st.status_title = "Signing in...".to_string();
-                        st.status_detail = if reg_ok {
-                            "Waiting for browser sign-in (or Paste Callback)...".to_string()
-                        } else {
-                            "Sign in, then click Paste Callback.".to_string()
+                        st.status_detail = match &reg_res {
+                            Ok(cmd) => {
+                                crate::wg::log_app_note(&format!("oauth handler registered: {cmd}"));
+                                "Waiting for browser sign-in (or Paste Callback)...".to_string()
+                            }
+                            Err(err) => {
+                                crate::wg::log_app_note(&format!(
+                                    "oauth handler register FAILED: {err}"
+                                ));
+                                format!("Auto-callback unavailable ({err}). Use Paste Callback.")
+                            }
                         };
                         set_dot_state(st, DotState::Connecting);
                         refresh_ui(st);
