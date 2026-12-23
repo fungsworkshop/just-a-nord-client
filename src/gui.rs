@@ -92,6 +92,7 @@ const ID_IP_LBL: usize = 22;
 const ID_IP_VAL: usize = 23;
 const ID_BTN_IP_REFRESH: usize = 24;
 const ID_IP_CITY: usize = 25;
+const ID_CITY_LBL: usize = 26;
 
 const IDM_OPEN: usize = 200;
 const IDM_STATUS: usize = 201;
@@ -208,6 +209,7 @@ struct AppState {
     hwnd_ip_lbl: HWND,
     hwnd_ip: HWND,
     hwnd_ip_city: HWND,
+    hwnd_city_lbl: HWND,
     hwnd_ip_refresh: HWND,
     hwnd_stats: HWND,
     hwnd_account: HWND,
@@ -1134,6 +1136,7 @@ unsafe extern "system" fn wnd_proc(
                     || ctrl == st.hwnd_ip_lbl
                     || ctrl == st.hwnd_ip
                     || ctrl == st.hwnd_ip_city
+                    || ctrl == st.hwnd_city_lbl
                     || ctrl == st.hwnd_stats;
                 SetBkMode(hdc, OPAQUE as i32);
                 if in_card {
@@ -1846,18 +1849,32 @@ pub fn run() -> Result<(), String> {
             ID_IP_VAL,
             fonts.ip,
         );
+        let city_lbl_w = scale(92, dpi);
+        let hwnd_city_lbl = make_ctrl(
+            "STATIC",
+            "City / Country",
+            0,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_CENTERIMAGE_FLAG,
+            cx,
+            card_y + scale(92, dpi),
+            city_lbl_w,
+            scale(18, dpi),
+            hwnd,
+            ID_CITY_LBL,
+            fonts.small,
+        );
         let hwnd_ip_city = make_ctrl(
             "STATIC",
             "",
             0,
             WS_CHILD | WS_VISIBLE | SS_NOPREFIX_FLAG | SS_ENDELLIPSIS_FLAG,
-            cx,
-            card_y + scale(93, dpi),
-            c_inner_w,
-            scale(17, dpi),
+            cx + city_lbl_w + scale(2, dpi),
+            card_y + scale(92, dpi),
+            c_inner_w - city_lbl_w - scale(2, dpi),
+            scale(18, dpi),
             hwnd,
             ID_IP_CITY,
-            fonts.small,
+            fonts.regular,
         );
         let hwnd_ip_refresh = make_ctrl(
             "BUTTON",
@@ -2074,6 +2091,7 @@ pub fn run() -> Result<(), String> {
             hwnd_ip_lbl,
             hwnd_ip,
             hwnd_ip_city,
+            hwnd_city_lbl,
             hwnd_ip_refresh,
             hwnd_stats,
             hwnd_account,
