@@ -133,12 +133,18 @@ impl HttpClient for WinHttpClient {
     }
 }
 
-fn https_get_plain(host: &str, path: &str, timeout_ms: i32) -> Result<String, String> {
+fn https_get_text(
+    host: &str,
+    path: &str,
+    accept: &str,
+    max_bytes: usize,
+    timeout_ms: i32,
+) -> Result<String, String> {
     let ua = wide("JustANordClient/0.9");
     let host_w = wide(host);
     let method_w = wide("GET");
     let path_w = wide(path);
-    let headers_w = wide("Accept: text/plain\r\n");
+    let headers_w = wide(&format!("Accept: {accept}\r\n"));
 
     unsafe {
         let session = HandleGuard(WinHttpOpen(
@@ -205,10 +211,10 @@ fn https_get_plain(host: &str, path: &str, timeout_ms: i32) -> Result<String, St
                 break;
             }
             // Cap response so a captive portal / error body cannot grow unbounded.
-            if resp.len() >= 128 {
+            if resp.len() >= max_bytes {
                 break;
             }
-            let to_read = avail.min((128 - resp.len()) as u32);
+            let to_read = avail.min((max_bytes - resp.len()) as u32);
             let start = resp.len();
             resp.resize(start + to_read as usize, 0);
             let mut read: u32 = 0;
@@ -219,17 +225,48 @@ fn https_get_plain(host: &str, path: &str, timeout_ms: i32) -> Result<String, St
             resp.truncate(start + read as usize);
         }
 
-        let text = String::from_utf8_lossy(&resp).trim().to_string();
-        if text.parse::<std::net::IpAddr>().is_ok() {
-            Ok(text)
-        } else {
-            Err("Invalid IP response".to_string())
-        }
+        Ok(String::from_utf8_lossy(&resp).trim().to_string())
     }
 }
 
-/// Fetch the current public IPv4 address via HTTPS (plain text, validated as IpAddr).
-pub fn fetch_public_ip() -> Result<String, String> {
-    https_get_plain("api.ipify.org", "/", 6_000)
-        .or_else(|_| https_get_plain("ipv4.icanhazip.com", "/", 6_000))
+/// Current public IPv4 address and (when available) its city/country.
+pub struct PublicIpInfo {
+    pub ip: String,
+    pub city: String,
+    pub country: String,
+}
+
+fn fetch_ip_only() -> Result<String, String> {
+    let text = https_get_text("api.ipify.org", "/", "text/plain", 128, 6_000)
+        .or_else(|_| https_get_text("ipv4.icanhazip.com", "/", "text/plain", 128, 6_000))?;
+    if text.parse::<std::net::IpAddr>().is_ok() {
+        Ok(text)
+    } else {
+        Err("Invalid IP response".to_string())
+    }
+}
+
+/// Fetch the current public IP plus its geolocated city (ipinfo.io/json, then IPv4-only fallback).
+pub fn fetch_public_ip_info() -> Result<PublicIpInfo, String> {
+    if let Ok(text) = https_get_text("ipinfo.io", "/json", "application/json", 1024, 6_000) {
+        if let Ok(v) = crate::json::parse(&text) {
+            if let Some(ip) = v.get_str("ip") {
+                if ip.parse::<std::net::IpAddr>().is_ok() {
+                    let city = v.get_str("city").unwrap_or("").trim().to_string();
+                    let country = v.get_str("country").unwrap_or("").trim().to_string();
+                    return Ok(PublicIpInfo {
+                        ip: ip.to_string(),
+                        city,
+                        country,
+                    });
+                }
+            }
+        }
+    }
+    let ip = fetch_ip_only()?;
+    Ok(PublicIpInfo {
+        ip,
+        city: String::new(),
+        country: String::new(),
+    })
 }

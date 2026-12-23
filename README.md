@@ -15,7 +15,7 @@
 - **100% native Win32 GUI**:
   - Common Controls v6 + `PerMonitorV2` DPI scaling + native Segoe UI font
   - Custom NordVPN-blue VPN shield logo embedded in exe, window, taskbar, and system tray
-  - Live **Public IP** readout (`api.ipify.org` with `ipv4.icanhazip.com` fallback) + **Refresh** button
+  - Live **Public IP + city** readout (`ipinfo.io/json`, with `api.ipify.org`/`ipv4.icanhazip.com` fallback) + **Refresh** button
   - Single-instance mutex (re-launching restores the existing window)
   - Minimize / close to system tray (left-click restores, right-click menu)
   - **OAuth Login** (auto `nordvpn://` callback via `WM_COPYDATA` with zero temp files, plus **Paste Callback** fallback button)

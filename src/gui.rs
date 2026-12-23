@@ -156,7 +156,7 @@ enum DotState {
 
 struct IpResult {
     gen: u64,
-    ip: Result<String, String>,
+    ip: Result<winhttp::PublicIpInfo, String>,
 }
 
 struct AppIcons {
@@ -432,10 +432,10 @@ fn start_ip_check(st: &mut AppState, delay_ms: u64, retry_once: bool) {
         if delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
-        let mut ip = winhttp::fetch_public_ip();
+        let mut ip = winhttp::fetch_public_ip_info();
         if ip.is_err() && retry_once {
             std::thread::sleep(std::time::Duration::from_millis(800));
-            ip = winhttp::fetch_public_ip();
+            ip = winhttp::fetch_public_ip_info();
         }
         let boxed = Box::into_raw(Box::new(IpResult { gen, ip }));
         unsafe {
@@ -1257,7 +1257,20 @@ unsafe extern "system" fn wnd_proc(
                 if res.gen == st.ip_req_gen {
                     st.ip_checking = false;
                     st.ip_text = match res.ip {
-                        Ok(ip) => ip,
+                        Ok(info) => {
+                            let place = if !info.city.is_empty() && !info.country.is_empty() {
+                                format!("{}, {}", info.city, info.country)
+                            } else if !info.city.is_empty() {
+                                info.city
+                            } else {
+                                info.country
+                            };
+                            if place.is_empty() {
+                                info.ip
+                            } else {
+                                format!("{}  ({})", info.ip, place)
+                            }
+                        }
                         Err(_) => "Unavailable".to_string(),
                     };
                     set_text(st.hwnd_ip, &st.ip_text);
