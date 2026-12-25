@@ -1303,11 +1303,25 @@ unsafe extern "system" fn wnd_proc(
                             st.status_title = "Disconnected".to_string();
                             st.status_detail = "Ready to connect.".to_string();
                             set_dot_state(st, DotState::Idle);
+                        } else if e.contains("HTTP 401") || e.contains("HTTP 403") {
+                            // Expired / revoked NordVPN session: drop stale credentials so the
+                            // sign-in buttons come back instead of retrying with a dead token.
+                            cred_store::delete(cred_store::TARGET_TOKEN);
+                            cred_store::delete(cred_store::TARGET_PRIVATE_KEY);
+                            oauth_cb::unregister_handler();
+                            st.pending_oauth = None;
+                            st.signed_in = false;
+                            st.status_title = "Session expired".to_string();
+                            st.status_detail = "Sign in again to continue.".to_string();
+                            set_dot_state(st, DotState::Error);
                         } else {
                             let mut msg = e;
-                            if let Some(p) = crate::wg::driver_log_path() {
-                                if p.exists() {
-                                    msg.push_str(&format!("  (log: {})", p.display()));
+                            // Handshake/WireGuard failures benefit from the on-disk driver log.
+                            if msg.contains("handshake") || msg.contains("WireGuard") {
+                                if let Some(p) = crate::wg::driver_log_path() {
+                                    if p.exists() {
+                                        msg.push_str(&format!("  (log: {})", p.display()));
+                                    }
                                 }
                             }
                             st.status_title = "Connection failed".to_string();
